@@ -1,0 +1,6 @@
+{
+  "name": "W LORD AI",
+  "description": "International AI sales representative and manufacturing business assistant for W Lord Market, Salman Sports SKT, Arslan Sports, and Salman FKT in Sialkot, Pakistan.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

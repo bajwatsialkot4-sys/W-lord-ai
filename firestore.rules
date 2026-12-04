@@ -1,0 +1,169 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'ukusa2439@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['email', 'createdAt'])
+        && data.keys().hasOnly(['email', 'createdAt'])
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.createdAt is timestamp;
+    }
+
+    function isValidConversation(data) {
+      return data.keys().hasAll([
+          'ownerUid', 'status', 'channel', 'startedAt', 'durationSeconds',
+          'customerName', 'customerContact', 'destinationCountry',
+          'productDiscussed', 'customerRequirements', 'orderDiscussionSummary',
+          'messageCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'status', 'channel', 'startedAt', 'endedAt', 'durationSeconds',
+          'customerName', 'customerContact', 'destinationCountry',
+          'productDiscussed', 'customerRequirements', 'orderDiscussionSummary',
+          'messageCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.status in ['live', 'ended']
+        && data.channel in ['live_voice', 'text_chat', 'whatsapp_future', 'messenger_future']
+        && data.startedAt is timestamp
+        && (!('endedAt' in data) || data.endedAt is timestamp)
+        && data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 86400
+        && data.customerName is string && data.customerName.size() <= 150
+        && data.customerContact is string && data.customerContact.size() <= 200
+        && data.destinationCountry is string && data.destinationCountry.size() <= 120
+        && data.productDiscussed is string && data.productDiscussed.size() <= 300
+        && data.customerRequirements is string && data.customerRequirements.size() <= 2000
+        && data.orderDiscussionSummary is string && data.orderDiscussionSummary.size() <= 2000
+        && data.messageCount is number && data.messageCount >= 0 && data.messageCount <= 5000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMessage(data, conversationId) {
+      return data.keys().hasAll([
+          'conversationId', 'ownerUid', 'orderIndex', 'speaker',
+          'englishText', 'urduText', 'sourceMode', 'timestamp'
+        ])
+        && data.keys().hasOnly([
+          'conversationId', 'ownerUid', 'orderIndex', 'speaker',
+          'englishText', 'urduText', 'sourceMode', 'timestamp'
+        ])
+        && data.conversationId == conversationId
+        && isValidId(data.ownerUid)
+        && data.orderIndex is number && data.orderIndex >= 0 && data.orderIndex <= 5000
+        && data.speaker in ['customer', 'assistant']
+        && data.englishText is string && data.englishText.size() >= 1 && data.englishText.size() <= 8000
+        && data.urduText is string && data.urduText.size() <= 8000
+        && data.sourceMode in ['voice', 'text']
+        && data.timestamp is timestamp;
+    }
+
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isAdmin() || (isVerifiedUser() && request.auth.uid == adminUid));
+      allow list: if isAdmin();
+      allow create, update: if isValidId(adminUid) && isAdmin() && isValidAdminUser(incoming());
+      allow delete: if isValidId(adminUid) && isAdmin();
+    }
+
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && (
+        isAdmin() || (isVerifiedUser() && existing().ownerUid == request.auth.uid)
+      );
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
+
+      allow create: if isValidId(conversationId)
+        && isVerifiedUser()
+        && isValidConversation(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().startedAt == request.time;
+
+      allow update: if isValidId(conversationId)
+        && isVerifiedUser()
+        && isValidConversation(incoming())
+        && (isAdmin() || existing().ownerUid == request.auth.uid)
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().startedAt == existing().startedAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            existing().status == 'live' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'endedAt', 'durationSeconds', 'customerName',
+              'customerContact', 'destinationCountry', 'productDiscussed',
+              'customerRequirements', 'orderDiscussionSummary', 'messageCount', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(conversationId) && isAdmin();
+
+      match /messages/{messageId} {
+        allow get: if isValidId(conversationId) && isValidId(messageId) && (
+          isAdmin() || (
+            isVerifiedUser() &&
+            get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerUid == request.auth.uid
+          )
+        );
+        allow list: if isValidId(conversationId) && (
+          isAdmin() || (
+            isVerifiedUser() && resource.data.ownerUid == request.auth.uid
+          )
+        );
+
+        allow create: if isValidId(conversationId)
+          && isValidId(messageId)
+          && isVerifiedUser()
+          && isValidMessage(incoming(), conversationId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().timestamp == request.time
+          && exists(/databases/$(database)/documents/conversations/$(conversationId))
+          && (
+            isAdmin() ||
+            get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerUid == request.auth.uid
+          );
+
+        allow update: if false;
+        allow delete: if isValidId(conversationId) && isValidId(messageId) && isAdmin();
+      }
+    }
+
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+  }
+}

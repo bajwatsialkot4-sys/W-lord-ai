@@ -1,0 +1,168 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized administrator record for W LORD AI Admin Conversation History.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Verified Google email of the administrator."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was granted."
+        }
+      },
+      "required": ["email", "createdAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "A live voice or text customer sales conversation session.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["live", "ended"]
+        },
+        "channel": {
+          "type": "string",
+          "enum": ["live_voice", "text_chat", "whatsapp_future", "messenger_future"]
+        },
+        "startedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "endedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "durationSeconds": {
+          "type": "number"
+        },
+        "customerName": {
+          "type": "string",
+          "maxLength": 150
+        },
+        "customerContact": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "destinationCountry": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "productDiscussed": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "customerRequirements": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "orderDiscussionSummary": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "messageCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "status",
+        "channel",
+        "startedAt",
+        "durationSeconds",
+        "customerName",
+        "customerContact",
+        "destinationCountry",
+        "productDiscussed",
+        "customerRequirements",
+        "orderDiscussionSummary",
+        "messageCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ConversationMessage": {
+      "title": "ConversationMessage",
+      "description": "Single chronological message in a customer conversation with English transcript and Urdu translation.",
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderIndex": {
+          "type": "number"
+        },
+        "speaker": {
+          "type": "string",
+          "enum": ["customer", "assistant"]
+        },
+        "englishText": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "urduText": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "sourceMode": {
+          "type": "string",
+          "enum": ["voice", "text"]
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "conversationId",
+        "ownerUid",
+        "orderIndex",
+        "speaker",
+        "englishText",
+        "urduText",
+        "sourceMode",
+        "timestamp"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Authorized administrator accounts."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Customer live voice and chat conversation metadata and summaries."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ConversationMessage" },
+      "description": "Chronological conversation messages with English transcript and Urdu translation."
+    }
+  }
+}

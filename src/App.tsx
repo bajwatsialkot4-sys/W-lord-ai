@@ -1,0 +1,145 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useEffect, useState } from 'react';
+import { PhoneCall, MessageSquareText } from 'lucide-react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { auth, testFirestoreConnection } from './firebase';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { LiveAssistantPage } from './components/LiveAssistantPage';
+import { AdminHistoryPage } from './components/AdminHistoryPage';
+
+type MainPage = 'live' | 'admin';
+
+export default function App() {
+  const [page, setPage] = useState<MainPage>('live');
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [firestoreStatus, setFirestoreStatus] = useState<{
+    reachable: boolean;
+    offline: boolean;
+    message: string;
+  }>({
+    reachable: false,
+    offline: false,
+    message: 'Checking Firestore...',
+  });
+
+  async function refreshFirestore(): Promise<void> {
+    const status = await testFirestoreConnection();
+    setFirestoreStatus(status);
+  }
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+    });
+
+    void testFirestoreConnection().then(setFirestoreStatus);
+
+    return () => unsub();
+  }, []);
+
+  return (
+    <ErrorBoundary>
+      <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 pb-16 md:pb-0">
+        {/* Clean 2-Page Header */}
+        <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 h-12 md:h-14 flex items-center justify-between gap-6">
+            <button
+              type="button"
+              onClick={() => setPage('live')}
+              className="text-base font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+            >
+              W LORD AI
+            </button>
+
+            <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
+              <button
+                type="button"
+                onClick={() => setPage('live')}
+                className={`py-1 whitespace-nowrap shrink-0 transition-colors ${
+                  page === 'live'
+                    ? 'text-slate-900 underline underline-offset-8 decoration-2 decoration-teal-700'
+                    : 'hover:text-slate-900'
+                }`}
+              >
+                Live Sales Assistant
+              </button>
+              <button
+                type="button"
+                onClick={() => setPage('admin')}
+                className={`py-1 whitespace-nowrap shrink-0 transition-colors ${
+                  page === 'admin'
+                    ? 'text-slate-900 underline underline-offset-8 decoration-2 decoration-teal-700'
+                    : 'hover:text-slate-900'
+                }`}
+              >
+                Admin Conversation History
+              </button>
+            </nav>
+
+            <div className="flex items-center shrink-0">
+              <button
+                type="button"
+                onClick={() => setPage(page === 'live' ? 'admin' : 'live')}
+                className="min-h-[36px] px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                {page === 'live' ? 'Admin Urdu History' : 'Back to Live AI'}
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {/* Only Two Main Pages */}
+        <main className="flex-1">
+          {page === 'live' ? (
+            <LiveAssistantPage
+              user={user}
+              firestoreStatus={firestoreStatus}
+              onRefreshFirestore={refreshFirestore}
+            />
+          ) : (
+            <AdminHistoryPage
+              user={user}
+              authReady={authReady}
+              firestoreStatus={firestoreStatus}
+            />
+          )}
+        </main>
+
+        {/* Android-First 2-Tab Bottom Bar */}
+        <nav
+          aria-label="Mobile Navigation"
+          className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
+        >
+          <div className="grid grid-cols-2 h-14 items-center">
+            <button
+              type="button"
+              onClick={() => setPage('live')}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
+                page === 'live' ? 'text-teal-700 font-semibold' : 'text-slate-500'
+              }`}
+            >
+              <PhoneCall className="w-5 h-5" />
+              <span className="text-[11px] whitespace-nowrap">Live Assistant</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setPage('admin')}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
+                page === 'admin' ? 'text-teal-700 font-semibold' : 'text-slate-500'
+              }`}
+            >
+              <MessageSquareText className="w-5 h-5" />
+              <span className="text-[11px] whitespace-nowrap">Admin History (Urdu)</span>
+            </button>
+          </div>
+        </nav>
+      </div>
+    </ErrorBoundary>
+  );
+}
