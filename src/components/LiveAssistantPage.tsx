@@ -16,6 +16,10 @@ import {
   Play,
   Square,
   CheckCircle2,
+  SlidersHorizontal,
+  Wifi,
+  WifiOff,
+  Download,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { signInWithPopup } from 'firebase/auth';
@@ -29,13 +33,31 @@ import {
 } from '../firebase';
 import { getLibraryArchitectureMeta, STARTER_SALES_LIBRARY } from '../data/salesLibrary';
 import { matchCustomerInput } from '../utils/matchingEngine';
-import { buildCustomerUrduTranslation, extractRuleBasedSummary } from '../utils/urduAndSummary';
 import {
+  composeContextualSalesReply,
+  createInitialConversationMemory,
+  type ConversationMemory,
+} from '../utils/conversationEngine';
+import { extractRuleBasedSummary } from '../utils/urduAndSummary';
+import {
+  analyzeAvailableVoices,
+  checkOnDeviceEnglishAvailability,
   detectBrowserVoiceCapabilities,
+  installOnDeviceEnglishPack,
+  isLikelyAiEchoTranscript,
   speakNaturalEnglish,
   stopBrowserSpeech,
   type BrowserSpeechRecognition,
+  type OnDeviceSpeechAvailability,
 } from '../utils/browserSpeech';
+import {
+  cacheSalesLibraryOffline,
+  enqueueLocalMessage,
+  getPendingSyncSnapshot,
+  markConversationSynced,
+  markMessageSynced,
+  upsertLocalConversation,
+} from '../utils/offlineStorage';
 import type { LiveConnectionState, LiveMessage, MatchResult } from '../types';
 
 interface LiveAssistantPageProps {
@@ -53,6 +75,30 @@ const QUICK_TEST_QUESTIONS = [
   'Are you ISO 9001 certified?',
 ];
 
+const VOICE_PREF_KEY = 'wlord_preferred_voice_uri';
+const SILENCE_PREF_KEY = 'wlord_silence_window_ms';
+const RATE_PREF_KEY = 'wlord_speech_rate';
+
+function readStoredNumber(key: string, fallback: number): number {
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const raw = window.localStorage.getItem(key);
+    const num = raw ? Number(raw) : NaN;
+    return Number.isFinite(num) ? num : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function readStoredString(key: string): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return window.localStorage.getItem(key) || '';
+  } catch {
+    return '';
+  }
+}
+
 export function LiveAssistantPage({
   user,
   firestoreStatus,
@@ -62,7 +108,11 @@ export function LiveAssistantPage({
   const [liveState, setLiveState] = useState<LiveConnectionState>('idle');
   const [micOn, setMicOn] = useState(true);
   const [speakerOn, setSpeakerOn] = useState(true);
-  const [echoGuardOn, setEchoGuardOn] = useState(true);
+  // Smart Barge-In keeps mic active with echo-fingerprint + AEC VAD so customer can interrupt anytime.
+  // Toggle to Strict Echo Guard if a loud 2-phone speakerphone feeds back TTS into the mic.
+  const [strictEchoGuard, setStrictEchoGuard] = useState(false);
+  const [showVoiceSettings, setShowVoiceSettings] = useState(false);
+
   const [statusMessage, setStatusMessage] = useState('Ready to start a live customer call');
   const [errorMsg, setErrorMsg] = useState('');
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -74,6 +124,27 @@ export function LiveAssistantPage({
   const [savingSummary, setSavingSummary] = useState(false);
   const [syncNotice, setSyncNotice] = useState('');
 
+  // Voice & Smart Listening Preferences
+  const [availableVoices, setAvailableVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [preferredVoiceURI, setPreferredVoiceURI] = useState<string>(() =>
+    readStoredString(VOICE_PREF_KEY)
+  );
+  const [silenceWindowMs, setSilenceWindowMs] = useState<number>(() =>
+    readStoredNumber(SILENCE_PREF_KEY, 900)
+  );
+  const [speechRate, setSpeechRate] = useState<number>(() => readStoredNumber(RATE_PREF_KEY, 0.97));
+  const [onDeviceSpeechStatus, setOnDeviceSpeechStatus] =
+    useState<OnDeviceSpeechAvailability>('unsupported');
+  const [installingVoicePack, setInstallingVoicePack] = useState(false);
+
+  // Offline / Slow Network & Sync Queue State
+  const [isOnline, setIsOnline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [isSlowNetwork, setIsSlowNetwork] = useState(false);
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const [localLibraryCached, setLocalLibraryCached] = useState(false);
+
   // Test Mode state
   const [testInput, setTestInput] = useState('');
   const [testResult, setTestResult] = useState<MatchResult | null>(null);
@@ -82,51 +153,141 @@ export function LiveAssistantPage({
   const voiceCaps = useMemo(() => detectBrowserVoiceCapabilities(), []);
   const libraryMeta = useMemo(() => getLibraryArchitectureMeta(), []);
 
-  // Mutable refs for real-time speech recognition & TTS callbacks
+  const voiceAnalysis = useMemo(
+    () =>
+      analyzeAvailableVoices(availableVoices, {
+        preferredVoiceURI: preferredVoiceURI || null,
+        preferLocal: !isOnline,
+      }),
+    [availableVoices, preferredVoiceURI, isOnline]
+  );
+
+  // Mutable refs for real-time audio state machine, VAD, utterance buffering & sync
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const restartTimerRef = useRef<number | null>(null);
+  const silenceTimerRef = useRef<number | null>(null);
   const isCallActiveRef = useRef(false);
   const isAiSpeakingRef = useRef(false);
   const aiSpeakingUntilMsRef = useRef(0);
+  const currentAiUtteranceRef = useRef('');
+  const consecutiveNoSpeechRef = useRef(0);
+
+  // Utterance accumulator so short pauses within a sentence never trigger premature replies
+  const pendingFinalPartsRef = useRef<string[]>([]);
+  const lastInterimTextRef = useRef('');
+  const silenceGraceExtensionsRef = useRef(0);
+
+  // Web Audio RMS VAD state (hardware echoCancellation: true)
+  const vadStreamRef = useRef<MediaStream | null>(null);
+  const vadContextRef = useRef<AudioContext | null>(null);
+  const vadRafRef = useRef<number | null>(null);
+  const lastVoiceEnergyMsRef = useRef(0);
+  const bargeInSpeechStartMsRef = useRef(0);
+
+  // Conversation Memory for multi-turn context without repeated greetings/questions
+  const conversationMemoryRef = useRef<ConversationMemory>(createInitialConversationMemory());
 
   const micOnRef = useRef(micOn);
   const speakerOnRef = useRef(speakerOn);
-  const echoGuardRef = useRef(echoGuardOn);
+  const strictEchoGuardRef = useRef(strictEchoGuard);
+  const silenceWindowRef = useRef(silenceWindowMs);
+  const preferredVoiceURIRef = useRef(preferredVoiceURI);
+  const speechRateRef = useRef(speechRate);
+  const isOnlineRef = useRef(isOnline);
   const userRef = useRef(user);
 
   const conversationIdRef = useRef<string | null>(null);
-  const firestoreCreatedRef = useRef(false);
   const startedAtMsRef = useRef<number | null>(null);
   const messagesRef = useRef<LiveMessage[]>([]);
   const orderCounterRef = useRef(0);
-  const unsavedQueueRef = useRef<LiveMessage[]>([]);
+  const syncMutexRef = useRef(false);
+  const retryCountRef = useRef(0);
+  const retryTimerRef = useRef<number | null>(null);
 
+  // Warm up in-memory index + cache library in IndexedDB on mount
   useEffect(() => {
-    // Warm up speech synthesis voices list on Android/Chrome
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.getVoices();
-      const handleVoicesChanged = () => {
-        window.speechSynthesis.getVoices();
-      };
-      window.speechSynthesis.addEventListener?.('voiceschanged', handleVoicesChanged);
-      return () => {
-        window.speechSynthesis.removeEventListener?.('voiceschanged', handleVoicesChanged);
-      };
-    }
-    return undefined;
+    matchCustomerInput('', STARTER_SALES_LIBRARY);
+    void cacheSalesLibraryOffline(STARTER_SALES_LIBRARY).then((stats) => {
+      setLocalLibraryCached(stats.cached);
+    });
+    void getPendingSyncSnapshot().then((snap) => setPendingSyncCount(snap.pendingCount));
+    void checkOnDeviceEnglishAvailability().then(setOnDeviceSpeechStatus);
   }, []);
+
+  // Load and track browser TTS voices dynamically
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return undefined;
+    const refreshVoices = () => {
+      const list = window.speechSynthesis.getVoices() || [];
+      setAvailableVoices(list);
+    };
+    refreshVoices();
+    window.speechSynthesis.addEventListener?.('voiceschanged', refreshVoices);
+    return () => {
+      window.speechSynthesis.removeEventListener?.('voiceschanged', refreshVoices);
+    };
+  }, []);
+
+  // Track browser online / offline / slow-connection status without interrupting speech
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+
+    const checkConnectionSpeed = () => {
+      const nav = navigator as unknown as {
+        connection?: { effectiveType?: string; downlink?: number };
+      };
+      const eff = nav.connection?.effectiveType;
+      setIsSlowNetwork(eff === 'slow-2g' || eff === '2g');
+    };
+
+    const handleOnline = () => {
+      setIsOnline(true);
+      isOnlineRef.current = true;
+      retryCountRef.current = 0;
+      checkConnectionSpeed();
+      void onRefreshFirestore();
+      if (userRef.current) {
+        void flushPendingToFirestore(userRef.current);
+      }
+    };
+
+    const handleOffline = () => {
+      setIsOnline(false);
+      isOnlineRef.current = false;
+      setIsSlowNetwork(false);
+    };
+
+    checkConnectionSpeed();
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    const navConn = (
+      navigator as unknown as {
+        connection?: EventTarget;
+      }
+    ).connection;
+    navConn?.addEventListener?.('change', checkConnectionSpeed);
+
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      navConn?.removeEventListener?.('change', checkConnectionSpeed);
+    };
+  }, [onRefreshFirestore]);
 
   useEffect(() => {
     micOnRef.current = micOn;
     if (!isCallActiveRef.current) return;
     if (!micOn) {
+      clearSilenceTimer();
       stopRecognitionInstance();
+      stopVadMonitor();
       setInterimCustomer('');
       if (!isAiSpeakingRef.current) {
         setStatusMessage('Microphone muted — Tap Mic ON or type below');
       }
-    } else if (!isAiSpeakingRef.current) {
+    } else if (!isAiSpeakingRef.current || !strictEchoGuardRef.current) {
       startRecognitionSession();
+      void startVadMonitor();
     }
   }, [micOn]);
 
@@ -136,6 +297,7 @@ export function LiveAssistantPage({
       stopBrowserSpeech();
       isAiSpeakingRef.current = false;
       aiSpeakingUntilMsRef.current = 0;
+      currentAiUtteranceRef.current = '';
       if (isCallActiveRef.current) {
         setLiveState('listening');
         setStatusMessage(
@@ -149,12 +311,39 @@ export function LiveAssistantPage({
   }, [speakerOn]);
 
   useEffect(() => {
-    echoGuardRef.current = echoGuardOn;
-  }, [echoGuardOn]);
+    strictEchoGuardRef.current = strictEchoGuard;
+  }, [strictEchoGuard]);
+
+  useEffect(() => {
+    silenceWindowRef.current = silenceWindowMs;
+    try {
+      window.localStorage.setItem(SILENCE_PREF_KEY, String(silenceWindowMs));
+    } catch {
+      // Ignore storage error
+    }
+  }, [silenceWindowMs]);
+
+  useEffect(() => {
+    preferredVoiceURIRef.current = preferredVoiceURI;
+    try {
+      window.localStorage.setItem(VOICE_PREF_KEY, preferredVoiceURI);
+    } catch {
+      // Ignore storage error
+    }
+  }, [preferredVoiceURI]);
+
+  useEffect(() => {
+    speechRateRef.current = speechRate;
+    try {
+      window.localStorage.setItem(RATE_PREF_KEY, String(speechRate));
+    } catch {
+      // Ignore storage error
+    }
+  }, [speechRate]);
 
   useEffect(() => {
     userRef.current = user;
-    if (user && unsavedQueueRef.current.length > 0) {
+    if (user && isOnlineRef.current) {
       void flushPendingToFirestore(user);
     }
   }, [user]);
@@ -176,7 +365,12 @@ export function LiveAssistantPage({
   useEffect(() => {
     return () => {
       isCallActiveRef.current = false;
+      clearSilenceTimer();
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+      }
       stopRecognitionInstance();
+      stopVadMonitor();
       stopBrowserSpeech();
     };
   }, []);
@@ -185,6 +379,135 @@ export function LiveAssistantPage({
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, interimCustomer]);
+
+  function clearSilenceTimer() {
+    if (silenceTimerRef.current !== null) {
+      window.clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+  }
+
+  function stopVadMonitor() {
+    if (vadRafRef.current !== null) {
+      cancelAnimationFrame(vadRafRef.current);
+      vadRafRef.current = null;
+    }
+    if (vadStreamRef.current) {
+      vadStreamRef.current.getTracks().forEach((t) => t.stop());
+      vadStreamRef.current = null;
+    }
+    if (vadContextRef.current) {
+      void vadContextRef.current.close().catch(() => undefined);
+      vadContextRef.current = null;
+    }
+  }
+
+  async function startVadMonitor() {
+    if (vadStreamRef.current) return;
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) return;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      if (!isCallActiveRef.current || !micOnRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      vadStreamRef.current = stream;
+      const ctx = new AudioCtx();
+      vadContextRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      source.connect(analyser);
+      const data = new Uint8Array(analyser.fftSize);
+
+      const tick = () => {
+        if (!isCallActiveRef.current || !micOnRef.current || !vadContextRef.current) return;
+        analyser.getByteTimeDomainData(data);
+        let sumSq = 0;
+        for (let i = 0; i < data.length; i++) {
+          const norm = (data[i] - 128) / 128;
+          sumSq += norm * norm;
+        }
+        const rms = Math.sqrt(sumSq / data.length);
+        const now = Date.now();
+
+        if (rms > 0.045) {
+          lastVoiceEnergyMsRef.current = now;
+          // Automatic acoustic barge-in when customer speaks continuously while AI is speaking
+          if (isAiSpeakingRef.current && !strictEchoGuardRef.current) {
+            if (bargeInSpeechStartMsRef.current === 0) {
+              bargeInSpeechStartMsRef.current = now;
+            } else if (now - bargeInSpeechStartMsRef.current > 280 && rms > 0.07) {
+              bargeInSpeechStartMsRef.current = 0;
+              handleInterruptAi(true);
+            }
+          } else {
+            bargeInSpeechStartMsRef.current = 0;
+          }
+        } else {
+          bargeInSpeechStartMsRef.current = 0;
+        }
+
+        vadRafRef.current = requestAnimationFrame(tick);
+      };
+
+      vadRafRef.current = requestAnimationFrame(tick);
+    } catch {
+      // Gracefully fall back to SpeechRecognition-only silence timing if getUserMedia is unavailable
+    }
+  }
+
+  function flushBufferedCustomerUtterance() {
+    clearSilenceTimer();
+    silenceGraceExtensionsRef.current = 0;
+    const combined = [...pendingFinalPartsRef.current, lastInterimTextRef.current]
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    pendingFinalPartsRef.current = [];
+    lastInterimTextRef.current = '';
+    setInterimCustomer('');
+
+    if (combined.length > 0) {
+      void processCustomerUtterance(combined, 'voice');
+    }
+  }
+
+  function scheduleSilenceCommit() {
+    clearSilenceTimer();
+    const waitMs = Math.max(700, Math.min(1800, silenceWindowRef.current));
+    silenceTimerRef.current = window.setTimeout(() => {
+      silenceTimerRef.current = null;
+      const now = Date.now();
+      const recentVoice = now - lastVoiceEnergyMsRef.current < 320;
+      const hasAnyText =
+        pendingFinalPartsRef.current.length > 0 || lastInterimTextRef.current.trim().length > 0;
+      if (!hasAnyText) return;
+
+      // If Web Audio VAD still hears the customer speaking at the boundary, wait slightly longer
+      if (recentVoice && silenceGraceExtensionsRef.current < 3) {
+        silenceGraceExtensionsRef.current += 1;
+        scheduleSilenceCommit();
+        return;
+      }
+
+      flushBufferedCustomerUtterance();
+    }, waitMs);
+  }
 
   function stopRecognitionInstance() {
     if (restartTimerRef.current !== null) {
@@ -206,14 +529,14 @@ export function LiveAssistantPage({
     }
   }
 
-  function scheduleRecognitionRestart(delayMs = 280) {
+  function scheduleRecognitionRestart(delayMs = 450) {
     if (restartTimerRef.current !== null) {
       window.clearTimeout(restartTimerRef.current);
     }
     restartTimerRef.current = window.setTimeout(() => {
       restartTimerRef.current = null;
       if (!isCallActiveRef.current || !micOnRef.current) return;
-      if (echoGuardRef.current && isAiSpeakingRef.current) return;
+      if (strictEchoGuardRef.current && isAiSpeakingRef.current) return;
       startRecognitionSession();
     }, delayMs);
   }
@@ -229,25 +552,20 @@ export function LiveAssistantPage({
       recognition.interimResults = true;
       recognition.lang = 'en-US';
       recognition.maxAlternatives = 1;
+      if (onDeviceSpeechStatus === 'available') {
+        recognition.processLocally = true;
+      }
       recognitionRef.current = recognition;
 
       recognition.onstart = () => {
         if (isCallActiveRef.current && !isAiSpeakingRef.current) {
           setLiveState('listening');
-          setStatusMessage('Connected · Listening for customer voice');
+          setStatusMessage('Listening patiently...');
         }
       };
 
       recognition.onresult = (event) => {
         if (!isCallActiveRef.current || !micOnRef.current) return;
-
-        // Speakerphone Echo Guard: ignore any microphone pickup during AI TTS playback + tail
-        if (
-          echoGuardRef.current &&
-          (isAiSpeakingRef.current || Date.now() < aiSpeakingUntilMsRef.current)
-        ) {
-          return;
-        }
 
         let interimChunk = '';
         const finalChunks: string[] = [];
@@ -263,19 +581,55 @@ export function LiveAssistantPage({
           }
         }
 
-        setInterimCustomer(interimChunk);
+        const combinedThisEvent = [...finalChunks, interimChunk].filter(Boolean).join(' ').trim();
+        if (!combinedThisEvent) return;
+
+        // While AI is speaking:
+        // - In Strict Echo Guard mode, ignore acoustic pickup until TTS finishes + brief tail
+        // - In Smart Barge-In mode, filter obvious self-echo and immediately interrupt on real customer speech!
+        if (isAiSpeakingRef.current || Date.now() < aiSpeakingUntilMsRef.current) {
+          if (strictEchoGuardRef.current) {
+            return;
+          }
+          if (isLikelyAiEchoTranscript(combinedThisEvent, currentAiUtteranceRef.current)) {
+            return;
+          }
+          if (combinedThisEvent.length >= 3) {
+            handleInterruptAi(true);
+          } else {
+            return;
+          }
+        }
+
+        consecutiveNoSpeechRef.current = 0;
+        lastVoiceEnergyMsRef.current = Date.now();
 
         if (finalChunks.length > 0) {
-          const fullUtterance = finalChunks.join(' ').trim();
-          setInterimCustomer('');
-          void processCustomerUtterance(fullUtterance, 'voice');
+          for (const chunk of finalChunks) {
+            const last = pendingFinalPartsRef.current[pendingFinalPartsRef.current.length - 1];
+            if (last !== chunk) {
+              pendingFinalPartsRef.current.push(chunk);
+            }
+          }
         }
+        lastInterimTextRef.current = interimChunk;
+
+        const livePreview = [...pendingFinalPartsRef.current, interimChunk]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+        setInterimCustomer(livePreview);
+
+        // Always wait for full silence window so natural pauses never interrupt the customer
+        scheduleSilenceCommit();
       };
 
       recognition.onerror = (event) => {
         if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
           isCallActiveRef.current = false;
+          clearSilenceTimer();
           stopRecognitionInstance();
+          stopVadMonitor();
           setLiveState('error');
           setStatusMessage('Microphone permission denied');
           setErrorMsg(
@@ -287,19 +641,33 @@ export function LiveAssistantPage({
           setErrorMsg('No working microphone was detected. Check your device mic or use Text Chat.');
           return;
         }
-        // 'no-speech' and 'network' recover cleanly on end
+        if (event.error === 'no-speech') {
+          consecutiveNoSpeechRef.current += 1;
+        }
       };
 
       recognition.onend = () => {
         if (recognitionRef.current === recognition) {
           recognitionRef.current = null;
         }
+
+        // If browser ended recognition while buffered text exists, schedule clean flush after silence window
+        if (
+          (pendingFinalPartsRef.current.length > 0 || lastInterimTextRef.current.trim()) &&
+          silenceTimerRef.current === null
+        ) {
+          scheduleSilenceCommit();
+        }
+
         if (
           isCallActiveRef.current &&
           micOnRef.current &&
-          !(echoGuardRef.current && isAiSpeakingRef.current)
+          !(strictEchoGuardRef.current && isAiSpeakingRef.current)
         ) {
-          scheduleRecognitionRestart(300);
+          // Gentle backoff prevents rapid start/stop microphone chime loops on Android
+          const restartDelay =
+            consecutiveNoSpeechRef.current > 2 ? 1200 : consecutiveNoSpeechRef.current > 0 ? 750 : 400;
+          scheduleRecognitionRestart(restartDelay);
         }
       };
 
@@ -312,86 +680,120 @@ export function LiveAssistantPage({
     }
   }
 
-  async function ensureConversationDoc(
-    activeUser: User,
-    channel: 'live_voice' | 'text_chat'
-  ): Promise<string> {
-    if (!conversationIdRef.current) {
-      conversationIdRef.current = makeFirestoreId('conv');
-    }
-    if (!firestoreCreatedRef.current) {
-      await createFirestoreConversation({
-        conversationId: conversationIdRef.current,
-        ownerUid: activeUser.uid,
-        channel,
-      });
-      firestoreCreatedRef.current = true;
-    }
-    return conversationIdRef.current;
+  async function refreshPendingSyncBadge() {
+    const snap = await getPendingSyncSnapshot();
+    setPendingSyncCount(snap.pendingCount);
   }
 
   async function flushPendingToFirestore(activeUser: User) {
-    if (unsavedQueueRef.current.length === 0) return;
+    if (syncMutexRef.current) return;
+    if (!isOnlineRef.current) return;
+    syncMutexRef.current = true;
     try {
-      const convId = await ensureConversationDoc(activeUser, 'live_voice');
-      const items = [...unsavedQueueRef.current];
-      unsavedQueueRef.current = [];
-      for (const msg of items) {
-        await appendFirestoreMessage({
-          conversationId: convId,
-          ownerUid: activeUser.uid,
-          message: msg,
-        });
+      const snap = await getPendingSyncSnapshot();
+      if (snap.pendingCount === 0) {
+        setPendingSyncCount(0);
+        return;
       }
-      await updateFirestoreConversation({
-        conversationId: convId,
-        messageCount: messagesRef.current.length,
-        durationSeconds: startedAtMsRef.current
-          ? Math.floor((Date.now() - startedAtMsRef.current) / 1000)
-          : elapsedSeconds,
-      });
-      setSyncNotice('Queued messages synced to Firebase.');
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Failed to sync queued messages to Firebase.'
-      );
+
+      const syncedConvIds = new Set<string>();
+      for (const conv of snap.conversations) {
+        await createFirestoreConversation({
+          conversationId: conv.id,
+          ownerUid: activeUser.uid,
+          channel: conv.channel,
+        });
+        syncedConvIds.add(conv.id);
+      }
+
+      for (const msgRec of snap.messages) {
+        if (!syncedConvIds.has(msgRec.conversationId)) {
+          await createFirestoreConversation({
+            conversationId: msgRec.conversationId,
+            ownerUid: activeUser.uid,
+            channel: msgRec.message.sourceMode === 'voice' ? 'live_voice' : 'text_chat',
+          });
+          syncedConvIds.add(msgRec.conversationId);
+        }
+        await appendFirestoreMessage({
+          conversationId: msgRec.conversationId,
+          ownerUid: activeUser.uid,
+          message: msgRec.message,
+        });
+        await markMessageSynced(msgRec.id);
+      }
+
+      for (const conv of snap.conversations) {
+        await updateFirestoreConversation({
+          conversationId: conv.id,
+          status: conv.status,
+          durationSeconds: conv.durationSeconds,
+          messageCount: conv.messageCount,
+          summary: conv.summary,
+        });
+        await markConversationSynced(conv.id);
+      }
+
+      retryCountRef.current = 0;
+      await refreshPendingSyncBadge();
+      setSyncNotice('Offline conversation history synced to Firebase.');
+    } catch {
+      // Capped exponential backoff so slow/flaky network never loops endlessly or freezes UI
+      retryCountRef.current += 1;
+      await refreshPendingSyncBadge();
+      if (retryCountRef.current <= 4 && isOnlineRef.current) {
+        const delay = Math.min(30000, 3000 * Math.pow(2, retryCountRef.current - 1));
+        if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = window.setTimeout(() => {
+          retryTimerRef.current = null;
+          if (userRef.current && isOnlineRef.current) {
+            void flushPendingToFirestore(userRef.current);
+          }
+        }, delay);
+      }
+    } finally {
+      syncMutexRef.current = false;
     }
   }
 
-  async function saveMessageToStateAndFirestore(msg: LiveMessage) {
+  async function saveMessageLocallyAndSyncInBackground(msg: LiveMessage) {
     messagesRef.current = [...messagesRef.current, msg];
     setMessages(messagesRef.current);
 
-    const activeUser = userRef.current;
-    if (!activeUser) {
-      unsavedQueueRef.current.push(msg);
-      return;
+    if (!conversationIdRef.current) {
+      conversationIdRef.current = makeFirestoreId('conv');
     }
+    const convId = conversationIdRef.current;
+    const duration = startedAtMsRef.current
+      ? Math.floor((Date.now() - startedAtMsRef.current) / 1000)
+      : 0;
 
-    try {
-      const convId = await ensureConversationDoc(
-        activeUser,
-        msg.sourceMode === 'voice' ? 'live_voice' : 'text_chat'
-      );
-      await appendFirestoreMessage({
-        conversationId: convId,
-        ownerUid: activeUser.uid,
-        message: msg,
-      });
-      await updateFirestoreConversation({
-        conversationId: convId,
-        messageCount: messagesRef.current.length,
-        durationSeconds: startedAtMsRef.current
-          ? Math.floor((Date.now() - startedAtMsRef.current) / 1000)
-          : 0,
-      });
-    } catch (err) {
-      unsavedQueueRef.current.push(msg);
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Could not save message to Firebase. Check connection.'
-      );
+    // 1. Always persist immediately to local IndexedDB queue (zero UI blocking)
+    const activeUser = userRef.current;
+    await upsertLocalConversation({
+      id: convId,
+      ownerUid: activeUser?.uid || 'local_pending',
+      channel: msg.sourceMode === 'voice' ? 'live_voice' : 'text_chat',
+      status: 'live',
+      startedAtMs: startedAtMsRef.current || Date.now(),
+      durationSeconds: duration,
+      messageCount: messagesRef.current.length,
+      synced: false,
+      updatedAtMs: Date.now(),
+    });
+    await enqueueLocalMessage({
+      id: msg.id,
+      conversationId: convId,
+      ownerUid: activeUser?.uid || 'local_pending',
+      message: msg,
+      synced: false,
+      createdAtMs: Date.now(),
+    });
+    await refreshPendingSyncBadge();
+
+    // 2. Sync to Firebase in background only if signed in and online
+    if (activeUser && isOnlineRef.current) {
+      void flushPendingToFirestore(activeUser);
     }
   }
 
@@ -400,46 +802,52 @@ export function LiveAssistantPage({
       return;
     }
 
-    // Pause SpeechRecognition during TTS playback when Speakerphone Echo Guard is ON
-    if (echoGuardRef.current) {
+    if (strictEchoGuardRef.current) {
       stopRecognitionInstance();
     }
 
     isAiSpeakingRef.current = true;
     aiSpeakingUntilMsRef.current = Date.now() + 60000;
+    currentAiUtteranceRef.current = replyEnglish;
     setLiveState('ai_speaking');
-    setStatusMessage('Speaking natural English response...');
+    setStatusMessage('Speaking...');
 
     const started = speakNaturalEnglish(replyEnglish, {
+      voiceURI: preferredVoiceURIRef.current || null,
+      preferLocal: !isOnlineRef.current,
+      rate: speechRateRef.current,
+      pitch: 1.03,
       onStart: () => {
         isAiSpeakingRef.current = true;
         if (isCallActiveRef.current) {
           setLiveState('ai_speaking');
-          setStatusMessage('W LORD AI speaking in English...');
+          setStatusMessage('W LORD AI speaking...');
         }
       },
       onEnd: () => {
         isAiSpeakingRef.current = false;
-        aiSpeakingUntilMsRef.current = Date.now() + 500;
+        aiSpeakingUntilMsRef.current = Date.now() + 260;
+        currentAiUtteranceRef.current = '';
         if (isCallActiveRef.current) {
           setLiveState('listening');
           setStatusMessage(
             micOnRef.current
-              ? 'Connected · Listening for customer voice'
+              ? 'Listening patiently...'
               : 'Microphone muted — Tap Mic ON to resume'
           );
-          if (micOnRef.current && echoGuardRef.current) {
-            scheduleRecognitionRestart(450);
+          if (micOnRef.current && strictEchoGuardRef.current) {
+            scheduleRecognitionRestart(380);
           }
         }
       },
       onError: () => {
         isAiSpeakingRef.current = false;
-        aiSpeakingUntilMsRef.current = Date.now() + 300;
+        aiSpeakingUntilMsRef.current = Date.now() + 200;
+        currentAiUtteranceRef.current = '';
         if (isCallActiveRef.current) {
           setLiveState('listening');
-          setStatusMessage('Connected · Listening for customer voice');
-          if (micOnRef.current && echoGuardRef.current) {
+          setStatusMessage('Listening patiently...');
+          if (micOnRef.current && strictEchoGuardRef.current) {
             scheduleRecognitionRestart(350);
           }
         }
@@ -449,9 +857,10 @@ export function LiveAssistantPage({
     if (!started) {
       isAiSpeakingRef.current = false;
       aiSpeakingUntilMsRef.current = 0;
+      currentAiUtteranceRef.current = '';
       if (isCallActiveRef.current) {
         setLiveState('listening');
-        setStatusMessage('Connected · Listening for customer voice');
+        setStatusMessage('Listening patiently...');
       }
     }
   }
@@ -467,36 +876,40 @@ export function LiveAssistantPage({
       startedAtMsRef.current = Date.now();
     }
 
-    const match = matchCustomerInput(clean, STARTER_SALES_LIBRARY);
-    const customerUrdu = buildCustomerUrduTranslation(clean, match);
+    const composed = composeContextualSalesReply(
+      clean,
+      conversationMemoryRef.current,
+      STARTER_SALES_LIBRARY
+    );
+    conversationMemoryRef.current = composed.updatedMemory;
 
     const customerMsg: LiveMessage = {
       id: makeFirestoreId('msg'),
       orderIndex: orderCounterRef.current++,
       speaker: 'customer',
       englishText: clean,
-      urduText: customerUrdu,
+      urduText: composed.customerUrduTranslation,
       sourceMode,
       timestampIso: new Date().toISOString(),
     };
-
-    await saveMessageToStateAndFirestore(customerMsg);
 
     const assistantMsg: LiveMessage = {
       id: makeFirestoreId('msg'),
       orderIndex: orderCounterRef.current++,
       speaker: 'assistant',
-      englishText: match.responseEnglish,
-      urduText: match.responseUrdu,
+      englishText: composed.responseEnglish,
+      urduText: composed.responseUrdu,
       sourceMode,
       timestampIso: new Date().toISOString(),
     };
 
-    await saveMessageToStateAndFirestore(assistantMsg);
-
+    // Speak immediately without waiting for any database/network calls!
     if (speakerOnRef.current && (sourceMode === 'voice' || isCallActiveRef.current)) {
-      speakAssistantReply(match.responseEnglish);
+      speakAssistantReply(composed.responseEnglish);
     }
+
+    await saveMessageLocallyAndSyncInBackground(customerMsg);
+    await saveMessageLocallyAndSyncInBackground(assistantMsg);
   }
 
   async function startLiveConversation() {
@@ -506,28 +919,20 @@ export function LiveAssistantPage({
 
     setErrorMsg('');
     setSyncNotice('');
-    void onRefreshFirestore();
+    if (isOnlineRef.current) {
+      void onRefreshFirestore();
+    }
 
     if (liveState === 'ended' || liveState === 'idle' || liveState === 'error') {
       conversationIdRef.current = makeFirestoreId('conv');
-      firestoreCreatedRef.current = false;
       startedAtMsRef.current = Date.now();
       orderCounterRef.current = 0;
       messagesRef.current = [];
+      pendingFinalPartsRef.current = [];
+      lastInterimTextRef.current = '';
+      conversationMemoryRef.current = createInitialConversationMemory();
       setMessages([]);
       setElapsedSeconds(0);
-    }
-
-    if (userRef.current) {
-      try {
-        await ensureConversationDoc(userRef.current, 'live_voice');
-      } catch (fsErr) {
-        setSyncNotice(
-          fsErr instanceof Error
-            ? `Conversation running; Firebase sync queued (${fsErr.message}).`
-            : 'Conversation running; Firebase sync queued.'
-        );
-      }
     }
 
     isCallActiveRef.current = true;
@@ -542,15 +947,21 @@ export function LiveAssistantPage({
     }
 
     setLiveState('connecting');
-    setStatusMessage('Starting browser microphone & speech recognition...');
+    setStatusMessage('Starting listening...');
     startRecognitionSession();
+    void startVadMonitor();
   }
 
   async function endLiveConversation() {
     isCallActiveRef.current = false;
     isAiSpeakingRef.current = false;
     aiSpeakingUntilMsRef.current = 0;
+    currentAiUtteranceRef.current = '';
+    clearSilenceTimer();
+    pendingFinalPartsRef.current = [];
+    lastInterimTextRef.current = '';
     stopRecognitionInstance();
+    stopVadMonitor();
     stopBrowserSpeech();
     setInterimCustomer('');
     setLiveState('ended');
@@ -563,41 +974,49 @@ export function LiveAssistantPage({
       ? Math.floor((Date.now() - startedAtMsRef.current) / 1000)
       : elapsedSeconds;
 
-    if (activeUser && convId) {
-      setSavingSummary(true);
-      try {
-        await ensureConversationDoc(activeUser, 'live_voice');
-        if (unsavedQueueRef.current.length > 0) {
+    if (convId && finalMessages.length > 0) {
+      const summaryData = extractRuleBasedSummary(finalMessages);
+      await upsertLocalConversation({
+        id: convId,
+        ownerUid: activeUser?.uid || 'local_pending',
+        channel: 'live_voice',
+        status: 'ended',
+        startedAtMs: startedAtMsRef.current || Date.now(),
+        durationSeconds: duration,
+        messageCount: finalMessages.length,
+        summary: summaryData,
+        synced: false,
+        updatedAtMs: Date.now(),
+      });
+      await refreshPendingSyncBadge();
+
+      if (activeUser && isOnlineRef.current) {
+        setSavingSummary(true);
+        try {
           await flushPendingToFirestore(activeUser);
+          setSyncNotice('Complete English + Urdu conversation saved to Firebase.');
+        } finally {
+          setSavingSummary(false);
         }
-        const summaryData =
-          finalMessages.length > 0 ? extractRuleBasedSummary(finalMessages) : undefined;
-        await updateFirestoreConversation({
-          conversationId: convId,
-          status: 'ended',
-          durationSeconds: duration,
-          messageCount: finalMessages.length,
-          summary: summaryData,
-        });
-        setSyncNotice('Complete English + Urdu conversation saved to Firebase.');
-      } catch (err) {
-        setErrorMsg(
-          err instanceof Error ? err.message : 'Conversation ended, but final summary failed to save.'
-        );
-      } finally {
-        setSavingSummary(false);
+      } else if (!isOnlineRef.current) {
+        setSyncNotice('Saved locally offline. It will sync to Firebase automatically once online.');
       }
     }
   }
 
-  function handleInterruptAi() {
+  function handleInterruptAi(automatic = false) {
     stopBrowserSpeech();
     isAiSpeakingRef.current = false;
-    aiSpeakingUntilMsRef.current = Date.now() + 200;
-    setLiveState('listening');
-    setStatusMessage('AI voice stopped — Listening for customer');
-    if (isCallActiveRef.current && micOnRef.current) {
-      scheduleRecognitionRestart(250);
+    aiSpeakingUntilMsRef.current = 0;
+    currentAiUtteranceRef.current = '';
+    if (isCallActiveRef.current) {
+      setLiveState('listening');
+      setStatusMessage(
+        automatic ? 'Customer speaking — listening...' : 'AI voice stopped — Listening for customer'
+      );
+      if (micOnRef.current && !recognitionRef.current) {
+        scheduleRecognitionRestart(150);
+      }
     }
   }
 
@@ -636,9 +1055,24 @@ export function LiveAssistantPage({
     }
     setIsTestingVoice(true);
     speakNaturalEnglish(testResult.responseEnglish, {
+      voiceURI: preferredVoiceURIRef.current || null,
+      preferLocal: !isOnline,
+      rate: speechRate,
+      pitch: 1.03,
       onEnd: () => setIsTestingVoice(false),
       onError: () => setIsTestingVoice(false),
     });
+  }
+
+  async function handleInstallOfflineVoicePack() {
+    setInstallingVoicePack(true);
+    try {
+      await installOnDeviceEnglishPack();
+      const updated = await checkOnDeviceEnglishAvailability();
+      setOnDeviceSpeechStatus(updated);
+    } finally {
+      setInstallingVoicePack(false);
+    }
   }
 
   async function handleConnectGoogleSync() {
@@ -698,7 +1132,7 @@ export function LiveAssistantPage({
           </div>
         </div>
 
-        {/* Honest Status Strip (Zero Paid AI API Required) */}
+        {/* Honest Status Strip (Zero Paid AI API Required + Connection Status) */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs pt-2 border-t border-slate-100">
           <div className="flex items-center justify-between bg-slate-50 rounded-xl px-3 py-2">
             <span className="text-slate-500">Live Voice Status</span>
@@ -714,7 +1148,7 @@ export function LiveAssistantPage({
               }`}
             >
               {liveState === 'listening'
-                ? 'Connected · Listening'
+                ? 'Listening'
                 : liveState === 'ai_speaking'
                 ? 'Speaking'
                 : liveState === 'connecting'
@@ -728,15 +1162,32 @@ export function LiveAssistantPage({
           </div>
 
           <div className="flex items-center justify-between bg-slate-50 rounded-xl px-3 py-2">
-            <span className="text-slate-500">Rule Engine &amp; Voice</span>
+            <span className="text-slate-500">Connection</span>
             <span
-              className={`font-semibold ${
-                voiceCaps.speechRecognitionSupported ? 'text-emerald-700' : 'text-amber-700'
+              className={`font-semibold inline-flex items-center gap-1 ${
+                !isOnline
+                  ? 'text-amber-700'
+                  : isSlowNetwork
+                  ? 'text-amber-700'
+                  : 'text-emerald-700'
               }`}
             >
-              {voiceCaps.speechRecognitionSupported
-                ? 'Ready (Free Browser Voice)'
-                : 'Text Ready (Mic Unsupported)'}
+              {!isOnline ? (
+                <>
+                  <WifiOff className="w-3.5 h-3.5" />
+                  Offline · Local Active
+                </>
+              ) : isSlowNetwork ? (
+                <>
+                  <Wifi className="w-3.5 h-3.5" />
+                  Slow · Local Active
+                </>
+              ) : (
+                <>
+                  <Wifi className="w-3.5 h-3.5" />
+                  Online{localLibraryCached ? ' · Cached' : ''}
+                </>
+              )}
             </span>
           </div>
 
@@ -744,15 +1195,21 @@ export function LiveAssistantPage({
             <span className="text-slate-500">Firebase Storage</span>
             <span
               className={`font-semibold ${
-                user && firestoreStatus.reachable
+                !isOnline
+                  ? 'text-amber-700'
+                  : user && firestoreStatus.reachable
                   ? 'text-emerald-700'
                   : firestoreStatus.offline
                   ? 'text-rose-700'
                   : 'text-amber-700'
               }`}
             >
-              {user && firestoreStatus.reachable
-                ? 'Saving Live'
+              {!isOnline
+                ? `Queued (${pendingSyncCount})`
+                : user && firestoreStatus.reachable
+                ? pendingSyncCount > 0
+                  ? `Syncing (${pendingSyncCount})`
+                  : 'Saving Live'
                 : firestoreStatus.offline
                 ? 'Offline'
                 : 'Sign In to Save'}
@@ -767,17 +1224,17 @@ export function LiveAssistantPage({
             <span>
               Voice recognition is not supported in this browser. For hands-free English voice
               listening, open in Android Chrome or desktop Chrome/Edge over HTTPS. Text Chat and
-              Test Mode work in every browser.
+              Test Mode work offline and online in every browser.
             </span>
           </div>
         )}
 
         {/* Firebase Sign-In Prompt if not authenticated yet */}
-        {!user && (
+        {!user && isOnline && (
           <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <p className="text-xs text-amber-900">
-              Sign in with Google so every customer conversation and its Urdu translation is saved
-              permanently to your private Firebase Firestore history.
+              Sign in with Google so every customer conversation and its Urdu translation syncs to
+              your private Firebase Firestore history{pendingSyncCount > 0 ? ` (${pendingSyncCount} queued locally)` : ''}.
             </p>
             <button
               type="button"
@@ -844,7 +1301,7 @@ export function LiveAssistantPage({
               </button>
             </div>
 
-            {/* Conversation Status + Two-Phone Speakerphone Echo Guard */}
+            {/* Conversation Status + Barge-In / Echo Mode + Voice Settings Toggle */}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
               <div className="flex items-center gap-2 text-slate-700">
                 <Radio
@@ -865,11 +1322,11 @@ export function LiveAssistantPage({
                 )}
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {liveState === 'ai_speaking' && (
                   <button
                     type="button"
-                    onClick={handleInterruptAi}
+                    onClick={() => handleInterruptAi(false)}
                     className="min-h-[36px] px-3 py-1 bg-amber-100 hover:bg-amber-200 text-amber-900 font-medium rounded-lg inline-flex items-center gap-1"
                   >
                     <Hand className="w-3.5 h-3.5" />
@@ -878,19 +1335,132 @@ export function LiveAssistantPage({
                 )}
                 <button
                   type="button"
-                  onClick={() => setEchoGuardOn((v) => !v)}
+                  onClick={() => setStrictEchoGuard((v) => !v)}
                   className={`min-h-[36px] px-3 py-1 rounded-lg border font-medium inline-flex items-center gap-1.5 ${
-                    echoGuardOn
+                    !strictEchoGuard
                       ? 'bg-teal-50 border-teal-200 text-teal-800'
-                      : 'bg-white border-slate-200 text-slate-600'
+                      : 'bg-white border-slate-200 text-slate-700'
                   }`}
-                  title="Prevents Phone 2 speaker audio from echoing back into Phone 2 microphone during 2-phone speakerphone calls"
+                  title="Auto Barge-In lets the customer interrupt anytime; Strict Echo Guard pauses mic during TTS on loud 2-phone speakerphones."
                 >
                   <ShieldCheck className="w-3.5 h-3.5" />
-                  Speakerphone Echo Guard: {echoGuardOn ? 'ON' : 'OFF'}
+                  {strictEchoGuard ? 'Strict Echo Guard' : 'Auto Barge-In: ON'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowVoiceSettings((v) => !v)}
+                  className="min-h-[36px] px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium inline-flex items-center gap-1.5"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  Voice &amp; Listening
                 </button>
               </div>
             </div>
+
+            {/* Compact Voice & Smart Listening Settings Drawer */}
+            {showVoiceSettings && (
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-3 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <label className="space-y-1 block">
+                    <span className="font-medium text-slate-700 block">
+                      Female Support Voice
+                    </span>
+                    <select
+                      value={preferredVoiceURI}
+                      onChange={(e) => setPreferredVoiceURI(e.target.value)}
+                      className="w-full min-h-[38px] px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-slate-800"
+                    >
+                      <option value="">
+                        Auto (Best US Female
+                        {voiceAnalysis.recommendedVoice
+                          ? `: ${voiceAnalysis.recommendedVoice.name}`
+                          : ''}
+                        )
+                      </option>
+                      {voiceAnalysis.englishVoices.map((v) => (
+                        <option key={v.voiceURI} value={v.voiceURI}>
+                          {v.name} ({v.lang}){v.localService ? ' · Offline' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="space-y-1 block">
+                    <span className="font-medium text-slate-700 block">
+                      Pause Wait Before Reply
+                    </span>
+                    <select
+                      value={silenceWindowMs}
+                      onChange={(e) => setSilenceWindowMs(Number(e.target.value))}
+                      className="w-full min-h-[38px] px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-slate-800"
+                    >
+                      <option value={800}>800 ms (Responsive)</option>
+                      <option value={900}>900 ms (Balanced Default)</option>
+                      <option value={1100}>1100 ms (Patient)</option>
+                      <option value={1400}>1400 ms (Long Pauses)</option>
+                    </select>
+                  </label>
+
+                  <label className="space-y-1 block">
+                    <span className="font-medium text-slate-700 block">Speaking Speed</span>
+                    <select
+                      value={speechRate}
+                      onChange={(e) => setSpeechRate(Number(e.target.value))}
+                      className="w-full min-h-[38px] px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-slate-800"
+                    >
+                      <option value={0.9}>0.90x (Calm &amp; Clear)</option>
+                      <option value={0.97}>0.97x (Natural Conversational)</option>
+                      <option value={1.04}>1.04x (Brisk)</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200/80 text-[11px] text-slate-600">
+                  <div>
+                    Active TTS:{' '}
+                    <span className="font-semibold text-slate-800">
+                      {voiceAnalysis.recommendedVoice
+                        ? `${voiceAnalysis.recommendedVoice.name} (${
+                            voiceAnalysis.selectedVoiceIsLocal ? 'Local / Offline' : 'Browser Voice'
+                          })`
+                        : 'Browser Default English'}
+                    </span>
+                    {!voiceAnalysis.hasSuitableFemaleVoice && availableVoices.length > 0 && (
+                      <span className="text-amber-700 ml-1.5">
+                        — No dedicated female voice was reported by this device; using best
+                        available English fallback.
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <span>
+                      Offline Speech-to-Text:{' '}
+                      <strong className="text-slate-800">
+                        {onDeviceSpeechStatus === 'available'
+                          ? 'On-device English ready'
+                          : onDeviceSpeechStatus === 'downloadable'
+                          ? 'English pack downloadable'
+                          : onDeviceSpeechStatus === 'downloading'
+                          ? 'Downloading pack...'
+                          : 'Requires internet (Text Chat works offline)'}
+                      </strong>
+                    </span>
+                    {onDeviceSpeechStatus === 'downloadable' && (
+                      <button
+                        type="button"
+                        disabled={installingVoicePack}
+                        onClick={() => void handleInstallOfflineVoicePack()}
+                        className="px-2.5 py-1 bg-teal-700 hover:bg-teal-800 text-white rounded-md inline-flex items-center gap-1"
+                      >
+                        <Download className="w-3 h-3" />
+                        {installingVoicePack ? 'Installing...' : 'Install Pack'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
           </>
         )}
 
@@ -1016,7 +1586,7 @@ export function LiveAssistantPage({
                     ) : (
                       <>
                         <Play className="w-3.5 h-3.5 text-teal-700" />
-                        Hear Voice
+                        Hear Female Voice
                       </>
                     )}
                   </button>
@@ -1050,8 +1620,8 @@ export function LiveAssistantPage({
           ) : (
             <div className="text-xs text-slate-500 py-4 text-center border border-dashed border-slate-200 rounded-xl">
               Enter or tap a sample question above to test matching confidence, English response,
-              Urdu translation, and natural browser speech output. (Test Mode does not write to
-              customer history.)
+              Urdu translation, and natural female browser speech output. (Test Mode does not write
+              to customer history.)
             </div>
           )}
         </section>
@@ -1062,7 +1632,7 @@ export function LiveAssistantPage({
             <span className="font-semibold text-slate-800">
               Customer Conversation (English Transcript)
             </span>
-            <span>Two-Phone Speakerphone Workflow Ready</span>
+            <span>Two-Phone &amp; Hands-Free Listening Ready</span>
           </div>
 
           <div className="flex-1 overflow-y-auto p-4 space-y-3">
@@ -1073,8 +1643,8 @@ export function LiveAssistantPage({
                 </p>
                 <p className="text-xs text-slate-500 leading-relaxed">
                   For SIM calls: put the customer call on speakerphone on Phone 1, keep this page
-                  open on Phone 2, and press Start Live. W LORD AI will listen using browser speech
-                  recognition and respond in calm, natural business English.
+                  open on Phone 2, and press Start Live. W LORD AI waits patiently until the
+                  customer finishes speaking and replies in a natural female voice.
                 </p>
               </div>
             ) : (
@@ -1115,7 +1685,7 @@ export function LiveAssistantPage({
                       {interimCustomer}
                     </div>
                     <span className="mt-1 px-1 text-[11px] text-slate-400">
-                      Customer speaking...
+                      Listening (waiting for customer to finish)...
                     </span>
                   </div>
                 )}
@@ -1124,7 +1694,7 @@ export function LiveAssistantPage({
             <div ref={messagesEndRef} />
           </div>
 
-          {/* Text Chat Option */}
+          {/* Text Chat Option (works fully offline too) */}
           <form
             onSubmit={handleSendText}
             className="p-3 border-t border-slate-200 bg-slate-50 rounded-b-2xl flex items-center gap-2"

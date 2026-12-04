@@ -112,6 +112,23 @@ export function makeFirestoreId(prefix: string): string {
   return `${prefix}_${Date.now()}_${rand}`.replace(/[^a-zA-Z0-9_-]/g, '_');
 }
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs = 8000): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error('Network request timed out while syncing to Firebase.'));
+    }, timeoutMs);
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
 export async function createFirestoreConversation(params: {
   conversationId: string;
   ownerUid: string;
@@ -119,22 +136,28 @@ export async function createFirestoreConversation(params: {
 }): Promise<void> {
   const path = `conversations/${params.conversationId}`;
   try {
-    await setDoc(doc(db, 'conversations', params.conversationId), {
-      ownerUid: clampStr(params.ownerUid, 128),
-      status: 'live',
-      channel: params.channel,
-      startedAt: serverTimestamp(),
-      durationSeconds: 0,
-      customerName: '',
-      customerContact: '',
-      destinationCountry: '',
-      productDiscussed: '',
-      customerRequirements: '',
-      orderDiscussionSummary: '',
-      messageCount: 0,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await withTimeout(
+      setDoc(
+        doc(db, 'conversations', params.conversationId),
+        {
+          ownerUid: clampStr(params.ownerUid, 128),
+          status: 'live',
+          channel: params.channel,
+          startedAt: serverTimestamp(),
+          durationSeconds: 0,
+          customerName: '',
+          customerContact: '',
+          destinationCountry: '',
+          productDiscussed: '',
+          customerRequirements: '',
+          orderDiscussionSummary: '',
+          messageCount: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      )
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -148,16 +171,22 @@ export async function appendFirestoreMessage(params: {
   const { conversationId, ownerUid, message } = params;
   const msgPath = `conversations/${conversationId}/messages/${message.id}`;
   try {
-    await setDoc(doc(db, 'conversations', conversationId, 'messages', message.id), {
-      conversationId: clampStr(conversationId, 128),
-      ownerUid: clampStr(ownerUid, 128),
-      orderIndex: Math.max(0, Math.min(5000, message.orderIndex)),
-      speaker: message.speaker,
-      englishText: clampStr(message.englishText, 8000) || '(empty)',
-      urduText: clampStr(message.urduText, 8000),
-      sourceMode: message.sourceMode,
-      timestamp: serverTimestamp(),
-    });
+    await withTimeout(
+      setDoc(
+        doc(db, 'conversations', conversationId, 'messages', message.id),
+        {
+          conversationId: clampStr(conversationId, 128),
+          ownerUid: clampStr(ownerUid, 128),
+          orderIndex: Math.max(0, Math.min(5000, message.orderIndex)),
+          speaker: message.speaker,
+          englishText: clampStr(message.englishText, 8000) || '(empty)',
+          urduText: clampStr(message.urduText, 8000),
+          sourceMode: message.sourceMode,
+          timestamp: serverTimestamp(),
+        },
+        { merge: true }
+      )
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, msgPath);
   }
