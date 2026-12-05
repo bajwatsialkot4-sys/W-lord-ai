@@ -17,17 +17,20 @@ const COUNTRY_PATTERNS: Array<{ label: string; urdu: string; regex: RegExp }> = 
 ];
 
 const PRODUCT_PATTERNS: Array<{ label: string; urdu: string; regex: RegExp }> = [
-  { label: 'Football / Soccer Uniforms', urdu: 'فٹ بال / ساکر یونیفارمز', regex: /\b(football|soccer)\s*(uniforms?|kits?|jerseys?)?\b/i },
+  { label: 'Football / Soccer Uniforms', urdu: 'فٹ بال / ساکر یونیفارمز', regex: /\b(?:football|soccer|footy)\s*(?:uniforms?|kits?|jerseys?)?\b/i },
   { label: 'Basketball Uniforms', urdu: 'باسکٹ بال یونیفارمز', regex: /\bbasketball\b/i },
   { label: 'Sports Jerseys', urdu: 'اسپورٹس جرسیز', regex: /\bjerseys?\b/i },
-  { label: 'Tracksuits', urdu: 'ٹریک سوٹس', regex: /\btracksuits?\b/i },
-  { label: 'Hoodies', urdu: 'ہوڈیز', regex: /\bhoodies?|hoody\b/i },
-  { label: 'T-Shirts', urdu: 'ٹی شرٹس', regex: /\bt-?shirts?\b/i },
-  { label: 'Polo Shirts', urdu: 'پولو شرٹس', regex: /\bpolos?|polo shirts?\b/i },
+  { label: 'Tracksuits', urdu: 'ٹریک سوٹس', regex: /\b(?:tracksuits?|trackies?)\b/i },
+  { label: 'Hoodies', urdu: 'ہوڈیز', regex: /\b(?:hoodies?|hoody|hoddies?)\b/i },
+  { label: 'Sweatshirts', urdu: 'سویٹ شرٹس', regex: /\b(?:sweatshirts?|crewnecks?|jumpers?)\b/i },
+  { label: 'T-Shirts', urdu: 'ٹی شرٹس', regex: /\b(?:t-?shirts?|tea\s*shirts?)\b/i },
+  { label: 'Polo Shirts', urdu: 'پولو شرٹس', regex: /\b(?:polos?|polo shirts?)\b/i },
+  { label: 'Leather Jackets', urdu: 'لیدر جیکٹس', regex: /\b(?:cowhide\s+|sheep\s+|genuine\s+)?leather\s*(?:biker|racing|varsity|motorcycle|motorbike)?\s*jackets?\b/i },
   { label: 'Jackets', urdu: 'جیکٹس', regex: /\bjackets?\b/i },
-  { label: 'Joggers', urdu: 'جاگرز', regex: /\bjoggers?\b/i },
+  { label: 'Joggers', urdu: 'جاگرز', regex: /\b(?:joggers?|sweatpants?)\b/i },
   { label: 'Sports Shorts', urdu: 'اسپورٹس شارٹس', regex: /\bshorts?\b/i },
-  { label: 'Custom Sportswear', urdu: 'کسٹم اسپورٹس ویئر', regex: /\b(sportswear|uniforms?|apparel)\b/i },
+  { label: 'Caps & Accessories', urdu: 'کیپس اور ایکسیسریز', regex: /\b(?:baseball\s+(?:caps?|hats?)|caps?|hats?|beanies?|socks?|accessories)\b/i },
+  { label: 'Custom Sportswear', urdu: 'کسٹم اسپورٹس ویئر', regex: /\b(?:sportswear|uniforms?|apparel)\b/i },
 ];
 
 export function extractDetectedDetails(text: string): {
@@ -44,7 +47,8 @@ export function extractDetectedDetails(text: string): {
     .map((m) => m[0].trim())
     .filter((q) => !/^\d{7,}$/.test(q)); // Exclude phone numbers
 
-  const countries = COUNTRY_PATTERNS.filter((c) => c.regex.test(text)).map(({ label, urdu }) => ({
+  const textWithoutEmail = text.replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, ' ');
+  const countries = COUNTRY_PATTERNS.filter((c) => c.regex.test(textWithoutEmail)).map(({ label, urdu }) => ({
     label,
     urdu,
   }));

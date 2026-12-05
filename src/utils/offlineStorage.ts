@@ -89,8 +89,9 @@ function txRequest<T>(req: IDBRequest<T>): Promise<T> {
   });
 }
 
-export async function cacheSalesLibraryOffline(
-  entries: SalesLibraryEntry[]
+export async function cacheSalesLibraryInBatches(
+  entries: SalesLibraryEntry[],
+  batchSize = 40
 ): Promise<OfflineLibraryCacheStats> {
   const phraseCount = entries.reduce((sum, e) => sum + 1 + e.alternatives.length, 0);
   const sizeBytes = JSON.stringify(entries).length;
@@ -110,9 +111,8 @@ export async function cacheSalesLibraryOffline(
   }
 
   try {
-    const tx = db.transaction(STORE_LIBRARY, 'readwrite');
-    const store = tx.objectStore(STORE_LIBRARY);
-    const existingMeta = (await txRequest(store.get('meta'))) as
+    const checkTx = db.transaction(STORE_LIBRARY, 'readonly');
+    const existingMeta = (await txRequest(checkTx.objectStore(STORE_LIBRARY).get('meta'))) as
       | { entryCount?: number; phraseCount?: number; sizeBytes?: number; cachedAtMs?: number }
       | undefined;
 
@@ -133,12 +133,30 @@ export async function cacheSalesLibraryOffline(
       };
     }
 
+    // Write staged chunks into IndexedDB batches so partial failures never corrupt prior committed library state
+    const totalBatches = Math.max(1, Math.ceil(entries.length / batchSize));
+    for (let b = 0; b < totalBatches; b++) {
+      const slice = entries.slice(b * batchSize, (b + 1) * batchSize);
+      const batchTx = db.transaction(STORE_LIBRARY, 'readwrite');
+      await txRequest(
+        batchTx.objectStore(STORE_LIBRARY).put({
+          id: `batch_v1_${b}`,
+          entries: slice,
+          batchIndex: b,
+          cachedAtMs: now,
+        })
+      );
+    }
+
+    const commitTx = db.transaction(STORE_LIBRARY, 'readwrite');
+    const store = commitTx.objectStore(STORE_LIBRARY);
     await txRequest(
       store.put({
         id: 'meta',
         entryCount: entries.length,
         phraseCount,
         sizeBytes,
+        batchCount: totalBatches,
         cachedAtMs: now,
       })
     );
@@ -168,6 +186,36 @@ export async function cacheSalesLibraryOffline(
       cachedAtMs: now,
       storageMode: 'memory',
     };
+  }
+}
+
+export async function cacheSalesLibraryOffline(
+  entries: SalesLibraryEntry[]
+): Promise<OfflineLibraryCacheStats> {
+  return cacheSalesLibraryInBatches(entries, 40);
+}
+
+export async function getBrowserStorageQuotaEstimate(): Promise<{
+  supported: boolean;
+  usageMB: number;
+  quotaMB: number;
+}> {
+  if (
+    typeof navigator === 'undefined' ||
+    !navigator.storage ||
+    typeof navigator.storage.estimate !== 'function'
+  ) {
+    return { supported: false, usageMB: 0, quotaMB: 0 };
+  }
+  try {
+    const est = await navigator.storage.estimate();
+    return {
+      supported: true,
+      usageMB: Number(((est.usage || 0) / (1024 * 1024)).toFixed(2)),
+      quotaMB: Number(((est.quota || 0) / (1024 * 1024)).toFixed(1)),
+    };
+  } catch {
+    return { supported: false, usageMB: 0, quotaMB: 0 };
   }
 }
 
@@ -416,6 +464,81 @@ export async function markMessageSynced(messageId: string): Promise<void> {
     // Ignore
   } finally {
     db.close();
+  }
+}
+
+export async function saveChunkedKbToIndexedDB(
+  version: string,
+  manifestPayload: unknown,
+  chunkPayloads: Array<{ file: string; tuples: unknown[] }>
+): Promise<boolean> {
+  const db = await openOfflineDb();
+  if (!db) return false;
+  try {
+    const now = Date.now();
+    for (const chunk of chunkPayloads) {
+      const tx = db.transaction(STORE_LIBRARY, 'readwrite');
+      await txRequest(
+        tx.objectStore(STORE_LIBRARY).put({
+          id: `kb50k_chunk_${chunk.file}`,
+          version,
+          tuples: chunk.tuples,
+          cachedAtMs: now,
+        })
+      );
+    }
+    const commitTx = db.transaction(STORE_LIBRARY, 'readwrite');
+    await txRequest(
+      commitTx.objectStore(STORE_LIBRARY).put({
+        id: 'kb50k_manifest',
+        version,
+        manifest: manifestPayload,
+        cachedAtMs: now,
+      })
+    );
+    db.close();
+    return true;
+  } catch {
+    db.close();
+    return false;
+  }
+}
+
+export async function loadChunkedKbFromIndexedDB(expectedVersion: string): Promise<{
+  manifest: unknown;
+  chunks: Array<{ file: string; tuples: unknown[] }>;
+} | null> {
+  const db = await openOfflineDb();
+  if (!db) return null;
+  try {
+    const tx = db.transaction(STORE_LIBRARY, 'readonly');
+    const store = tx.objectStore(STORE_LIBRARY);
+    const metaRec = (await txRequest(store.get('kb50k_manifest'))) as
+      | { version?: string; manifest?: { chunks?: Array<{ file: string }> } }
+      | undefined;
+
+    if (!metaRec || metaRec.version !== expectedVersion || !metaRec.manifest?.chunks) {
+      db.close();
+      return null;
+    }
+
+    const chunks: Array<{ file: string; tuples: unknown[] }> = [];
+    for (const ch of metaRec.manifest.chunks) {
+      const rec = (await txRequest(store.get(`kb50k_chunk_${ch.file}`))) as
+        | { version?: string; tuples?: unknown[] }
+        | undefined;
+      if (!rec || rec.version !== expectedVersion || !Array.isArray(rec.tuples)) {
+        db.close();
+        return null;
+      }
+      chunks.push({ file: ch.file, tuples: rec.tuples });
+    }
+
+    db.close();
+    return { manifest: metaRec.manifest, chunks };
+  } catch {
+    db.close();
+    return null;
   }
 }
 

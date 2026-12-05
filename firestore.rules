@@ -151,10 +151,10 @@ service cloud.firestore {
           && isValidMessage(incoming(), conversationId)
           && incoming().ownerUid == request.auth.uid
           && incoming().timestamp == request.time
-          && exists(/databases/$(database)/documents/conversations/$(conversationId))
+          && existsAfter(/databases/$(database)/documents/conversations/$(conversationId))
           && (
             isAdmin() ||
-            get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerUid == request.auth.uid
+            getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerUid == request.auth.uid
           );
 
         allow update: if false;

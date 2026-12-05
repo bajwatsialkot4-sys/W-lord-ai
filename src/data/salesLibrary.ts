@@ -1,5 +1,6 @@
 import type { LibraryArchitectureMeta, SalesLibraryEntry } from '../types.ts';
 import { REGIONAL_EXPANSION_ENTRIES } from './regionalExpansion.ts';
+import { EXPANDED_LIBRARY_ENTRIES } from './expandedLibraryBatches.ts';
 
 export const FALLBACK_RESPONSE_ENGLISH =
   'Thank you for sharing that with us. I have noted your exact question for our owner and production team at W Lord Market (Sialkot) so we can confirm the verified details and get back to you accurately. Could you also share your product type, approximate quantity, or destination country?';
@@ -691,17 +692,20 @@ export const STARTER_SALES_LIBRARY: SalesLibraryEntry[] = [
     customerInputUrduHint: 'گاہک براہِ راست اونر یا سیلز مینیجر سے بات کرنا چاہتا ہے۔',
   },
   ...REGIONAL_EXPANSION_ENTRIES,
+  ...EXPANDED_LIBRARY_ENTRIES,
 ];
 
-export function getLibraryArchitectureMeta(): LibraryArchitectureMeta {
-  const totalAlternativePhrases = STARTER_SALES_LIBRARY.reduce(
-    (sum, entry) => sum + 1 + entry.alternatives.length,
+export function getLibraryArchitectureMeta(
+  activeEntries: SalesLibraryEntry[] = STARTER_SALES_LIBRARY
+): LibraryArchitectureMeta {
+  const totalAlternativePhrases = activeEntries.reduce(
+    (sum, entry) => sum + 1 + entry.alternatives.length + (entry.asrVariations?.length ?? 0),
     0
   );
-  const categories = new Set(STARTER_SALES_LIBRARY.map((entry) => entry.category));
+  const categories = new Set(activeEntries.map((entry) => entry.category));
   return {
-    targetCapacity: Math.max(5000, STARTER_SALES_LIBRARY.length),
-    loadedStarterEntries: STARTER_SALES_LIBRARY.length,
+    targetCapacity: Math.max(50000, activeEntries.length),
+    loadedStarterEntries: activeEntries.length,
     totalAlternativePhrases,
     categoriesCount: categories.size,
   };

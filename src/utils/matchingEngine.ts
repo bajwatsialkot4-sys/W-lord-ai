@@ -39,6 +39,7 @@ type ProductType =
   | 'basketball'
   | 'baseball'
   | 'hockey'
+  | 'cap_accessory'
   | 'sportswear';
 
 const STOPWORDS = new Set([
@@ -59,13 +60,18 @@ const STEM_MAP: Record<string, string> = {
   hodie: 'hoodie',
   sweatshirts: 'sweatshirt',
   crewnecks: 'crewneck',
+  jumpers: 'sweatshirt',
+  jumper: 'sweatshirt',
   jerseys: 'jersey',
   jersy: 'jersey',
   jersies: 'jersey',
   uniforms: 'uniform',
   kits: 'kit',
+  footy: 'football',
   tracksuits: 'tracksuit',
   traksuit: 'tracksuit',
+  trackies: 'tracksuit',
+  trackie: 'tracksuit',
   jackets: 'jacket',
   windbreakers: 'windbreaker',
   joggers: 'jogger',
@@ -80,6 +86,15 @@ const STEM_MAP: Record<string, string> = {
   tee: 'tshirt',
   tees: 'tshirt',
   polos: 'polo',
+  caps: 'cap',
+  hats: 'cap',
+  hat: 'cap',
+  beanies: 'cap',
+  beanie: 'cap',
+  socks: 'sock',
+  bags: 'bag',
+  backpacks: 'bag',
+  accessories: 'accessory',
   logos: 'logo',
   designs: 'design',
   mockups: 'mockup',
@@ -199,6 +214,9 @@ const STEM_MAP: Record<string, string> = {
   waistbands: 'waistband',
   watsapp: 'whatsapp',
   whatsap: 'whatsapp',
+  insta: 'instagram',
+  ig: 'instagram',
+  fb: 'facebook',
   missing: 'miss',
   missed: 'miss',
   shortage: 'miss',
@@ -207,8 +225,11 @@ const STEM_MAP: Record<string, string> = {
   defects: 'defect',
   returns: 'return',
   refunds: 'refund',
+  exchanges: 'exchange',
   arrived: 'arrive',
   received: 'receive',
+  updates: 'update',
+  status: 'update',
   brands: 'brand',
   certifications: 'certification',
   certified: 'certification',
@@ -403,6 +424,11 @@ const TOKEN_TO_INTENTS: Record<string, IntentType[]> = {
   refund: ['complaint'],
   exchange: ['complaint'],
   replace: ['complaint'],
+  remake: ['complaint'],
+  faulty: ['complaint'],
+  overdue: ['complaint'],
+  crooked: ['complaint'],
+  smudge: ['complaint'],
   late: ['complaint'],
   delay: ['complaint'],
   broken: ['complaint'],
@@ -417,6 +443,8 @@ const TOKEN_TO_INTENTS: Record<string, IntentType[]> = {
   confirm: ['order'],
   confirmation: ['order'],
   reorder: ['order'],
+  update: ['order'],
+  progress: ['order'],
   turnaround: ['order'],
   timeline: ['order'],
   whatsapp: ['order'],
@@ -431,13 +459,19 @@ const TOKEN_TO_INTENTS: Record<string, IntentType[]> = {
   afternoon: ['greeting'],
   evening: ['greeting'],
 
-  // Company / Factory
+  // Company / Factory / Trust / Social
   company: ['company'],
   factory: ['company'],
   sialkot: ['company'],
   salman: ['company'],
   arslan: ['company'],
   legit: ['company'],
+  scam: ['company'],
+  trust: ['company'],
+  guarantee: ['company'],
+  instagram: ['company'],
+  tiktok: ['company'],
+  facebook: ['company'],
   certification: ['company'],
   iso: ['company'],
   bsci: ['company'],
@@ -469,6 +503,11 @@ const PRODUCT_TOKENS: Record<string, ProductType> = {
   baseball: 'baseball',
   softball: 'baseball',
   hockey: 'hockey',
+  cap: 'cap_accessory',
+  sock: 'cap_accessory',
+  bag: 'cap_accessory',
+  headband: 'cap_accessory',
+  accessory: 'cap_accessory',
   sportswear: 'sportswear',
   activewear: 'sportswear',
   gymwear: 'sportswear',
@@ -488,34 +527,61 @@ const PRODUCT_LABELS: Record<ProductType, { en: string; ur: string }> = {
   basketball: { en: 'basketball uniforms', ur: 'باسکٹ بال یونیفارمز' },
   baseball: { en: 'baseball jerseys', ur: 'بیس بال جرسیز' },
   hockey: { en: 'hockey jerseys', ur: 'ہاکی جرسیز' },
+  cap_accessory: { en: 'caps & sportswear accessories', ur: 'کیپس اور اسپورٹس ایکسیسریز' },
   sportswear: { en: 'custom sportswear', ur: 'کسٹم اسپورٹس ویئر' },
 };
 
 const CATEGORY_DEFAULT_INTENTS: Partial<Record<string, IntentType[]>> = {
   greeting: ['greeting'],
   company_info: ['company'],
+  business_introductions: ['company'],
   pricing_quotation: ['price'],
   pricing_quotations_negotiation: ['price'],
+  price_negotiations: ['price'],
+  discounts: ['price'],
   moq_wholesale: ['quantity'],
   moq_wholesale_inquiries: ['quantity'],
+  product_quantities: ['quantity'],
   bulk_order_quantities: ['quantity'],
   samples: ['sample'],
   samples_design_approvals: ['sample', 'design'],
   shipping_delivery: ['shipping'],
   shipping_tracking_customs: ['shipping'],
+  usa_orders: ['shipping'],
+  uk_orders: ['shipping'],
+  canadian_orders: ['shipping'],
+  european_orders: ['shipping'],
+  international_buyers_regions: ['shipping'],
   payment_payoneer: ['payment'],
   payment_payoneer_billing: ['payment'],
   order_collection: ['order'],
   order_confirmation_details: ['order'],
+  order_placement: ['order'],
+  order_changes: ['order'],
+  order_updates: ['order'],
+  whatsapp_inquiries: ['order'],
+  social_media_inquiries: ['company'],
   complaints_returns_support: ['complaint'],
+  delivery_complaints: ['complaint'],
+  product_complaints: ['complaint'],
+  returns_exchanges: ['complaint'],
+  delayed_responses: ['complaint', 'order'],
+  angry_customers: ['complaint'],
+  customer_confusion: ['design'],
   manufacturing_printing_embroidery: ['printing'],
+  logo_printing: ['printing'],
+  embroidery: ['printing'],
+  sublimation_printing: ['printing'],
   custom_designs_logos: ['design'],
   customization: ['design'],
   fabric_sizing: ['fabric', 'size'],
+  fabric_types: ['fabric'],
+  fabric_quality: ['fabric'],
   fabric_stitching_sizing_edge: ['fabric', 'size'],
   stock_availability: ['availability'],
   availability_general: ['availability'],
   trust_factory_verification: ['company'],
+  difficult_questions: ['company', 'price'],
 };
 
 const CONCEPT_GROUPS: Record<string, string> = {
@@ -604,65 +670,82 @@ const UNVERIFIED_FORCE_FALLBACK_PATTERNS: RegExp[] = [
   /\b(cricket bat|tennis racket|shoes|boots|sneakers|cleats|football boots|footwear|laptop|iphone|ipad|macbook|phone case|tablet|furniture|watches|electronics|mug|mugs|weather|bitcoin|crypto|flight)\b/i,
 ];
 
+const NORMALIZE_REPLACEMENTS: Array<[RegExp, string]> = [
+  [/\bi['’]m\b/g, 'i am'],
+  [/\bwe['’]re\b/g, 'we are'],
+  [/\byou['’]re\b/g, 'you are'],
+  [/\bwhat['’]s\b/g, 'what is'],
+  [/\bwhere['’]s\b/g, 'where is'],
+  [/\bhow['’]s\b/g, 'how is'],
+  [/\bit['’]s\b/g, 'it is'],
+  [/\bthat['’]s\b/g, 'that is'],
+  [/\bdon['’]t\b/g, 'do not'],
+  [/\bdoesn['’]t\b/g, 'does not'],
+  [/\bcan['’]t\b/g, 'can not'],
+  [/\bwon['’]t\b/g, 'will not'],
+  [/\bwanna\b/g, 'want to'],
+  [/\bgonna\b/g, 'going to'],
+  [/\bgimme\b/g, 'give me'],
+  [/\blemme\b/g, 'let me'],
+  [/\bkinda\b/g, 'kind of'],
+  [/\by['’]?all\b/g, 'you all'],
+  [/\bhasn['’]t\b/g, 'has not'],
+  [/\bhaven['’]t\b/g, 'have not'],
+  [/\bpay\s*near\b|\bpay\s*on\s*ear\b|\bpioneer\b/g, 'payoneer'],
+  [/\bwho\s*dies\b|\bwho\s*dyes\b/g, 'hoodies'],
+  [/\btea\s*shirts?\b|\bt[-\s]?shirts?\b|\btees?\b/g, 'tshirt'],
+  [/\bpoll\s*oh\b|\bpole\s*oh\b/g, 'polo'],
+  [/\btrack\s*suits?\b|\bsweat\s*suits?\b/g, 'tracksuit'],
+  [/\bsweat\s*shirts?\b|\bsweet\s*shirts?\b/g, 'sweatshirt'],
+  [/\bsweat\s*pants?\b/g, 'sweatpant'],
+  [/\bsial\s*coat\b|\bsee\s*all\s*coat\b|\bseal\s*coat\b/g, 'sialkot'],
+  [/\bsal\s*man\b/g, 'salman'],
+  [/\bars\s*lan\b/g, 'arslan'],
+  [/\bin\s*broidery\b/g, 'embroidery'],
+  [/\bsub\s*elimination\b|\bsub\s*limb\s*nation\b/g, 'sublimation'],
+  [/\bwhat['’]?s\s+app\b|\bwhats\s+app\b/g, 'whatsapp'],
+  [/\btick\s*tock\b|\btik\s*tok\b/g, 'tiktok'],
+  [/\bface\s*book\b/g, 'facebook'],
+  [/\binsta\s*gram\b/g, 'instagram'],
+  [/\bd\s+t\s+f\b/g, 'dtf'],
+  [/\bd\s+t\s+g\b/g, 'dtg'],
+  [/\bm\s+o\s+q\b/g, 'minimum order quantity moq'],
+  [/\bu\.?s\.?a\.?\b|\bunited states\b|\bamerica\b|\bthe states\b|\bus\b/g, 'usa'],
+  [/\bu\.?k\.?\b|\bunited kingdom\b|\bengland\b|\bbritain\b/g, 'uk'],
+  [/\bcali\b/g, 'california'],
+  [/\bnew york\b|\bny\b/g, 'newyork'],
+  [/\bu\b/g, 'you'],
+  [/\bur\b/g, 'your'],
+  [/\br\b/g, 'are'],
+  [/\bwat\b|\bwht\b/g, 'what'],
+  [/\bmch\b/g, 'much'],
+  [/\bmoq\b/g, 'minimum order quantity moq'],
+  [/\bqty\b/g, 'quantity'],
+  [/\bpcs\b/g, 'pieces'],
+  [/\btech pack\b/g, 'techpack'],
+];
+
+const FAST_SLANG_GATE =
+  /'|’|\b(?:wanna|gonna|gimme|lemme|kinda|hasn|haven|pay|pioneer|who\s*di|tea\s*shirt|t[-\s]?shirt|tee|tees|poll\s*oh|pole\s*oh|track\s*suit|sweat\s*suit|sweat\s*shirt|sweet\s*shirt|sweat\s*pant|sial|see\s*all|seal\s*coat|sal\s*man|ars\s*lan|in\s*broidery|sub\s*elim|sub\s*limb|whats?\s*app|tick\s*tock|tik\s*tok|face\s*book|insta\s*gram|d\s+t\s+[fg]|m\s+o\s+q|u\.?s\.?a?|usa|us|united\s+states|america|the\s+states|u\.?k|uk|united\s+kingdom|england|britain|cali|new\s*york|ny|u|ur|r|wat|wht|mch|moq|qty|pcs|tech\s*pack)\b/;
+
 export function normalizeEnglishText(input: string): string {
   let text = input.toLowerCase();
 
-  const replacements: Array<[RegExp, string]> = [
-    [/\bi['’]m\b/g, 'i am'],
-    [/\bwe['’]re\b/g, 'we are'],
-    [/\byou['’]re\b/g, 'you are'],
-    [/\bwhat['’]s\b/g, 'what is'],
-    [/\bwhere['’]s\b/g, 'where is'],
-    [/\bhow['’]s\b/g, 'how is'],
-    [/\bit['’]s\b/g, 'it is'],
-    [/\bthat['’]s\b/g, 'that is'],
-    [/\bdon['’]t\b/g, 'do not'],
-    [/\bdoesn['’]t\b/g, 'does not'],
-    [/\bcan['’]t\b/g, 'can not'],
-    [/\bwon['’]t\b/g, 'will not'],
-    [/\bwanna\b/g, 'want to'],
-    [/\bgonna\b/g, 'going to'],
-    [/\bgimme\b/g, 'give me'],
-    [/\blemme\b/g, 'let me'],
-    [/\bkinda\b/g, 'kind of'],
-    [/\bpay\s*near\b|\bpay\s*on\s*ear\b|\bpioneer\b/g, 'payoneer'],
-    [/\bwho\s*dies\b|\bwho\s*dyes\b/g, 'hoodies'],
-    [/\btea\s*shirts?\b|\bt[-\s]?shirts?\b|\btees?\b/g, 'tshirt'],
-    [/\btrack\s*suits?\b|\bsweat\s*suits?\b/g, 'tracksuit'],
-    [/\bsweat\s*shirts?\b/g, 'sweatshirt'],
-    [/\bsweat\s*pants?\b/g, 'sweatpant'],
-    [/\bsial\s*coat\b|\bsee\s*all\s*coat\b|\bseal\s*coat\b/g, 'sialkot'],
-    [/\bsal\s*man\b/g, 'salman'],
-    [/\bars\s*lan\b/g, 'arslan'],
-    [/\bd\s+t\s+f\b/g, 'dtf'],
-    [/\bd\s+t\s+g\b/g, 'dtg'],
-    [/\bm\s+o\s+q\b/g, 'minimum order quantity moq'],
-    [/\bu\.?s\.?a\.?\b|\bunited states\b|\bamerica\b|\bthe states\b|\bus\b/g, 'usa'],
-    [/\bu\.?k\.?\b|\bunited kingdom\b|\bengland\b|\bbritain\b/g, 'uk'],
-    [/\bcali\b/g, 'california'],
-    [/\bnew york\b|\bny\b/g, 'newyork'],
-    [/\bu\b/g, 'you'],
-    [/\bur\b/g, 'your'],
-    [/\br\b/g, 'are'],
-    [/\bwat\b|\bwht\b/g, 'what'],
-    [/\bmch\b/g, 'much'],
-    [/\bmoq\b/g, 'minimum order quantity moq'],
-    [/\bqty\b/g, 'quantity'],
-    [/\bpcs\b/g, 'pieces'],
-    [/\btech pack\b/g, 'techpack'],
-  ];
-
-  for (const [pattern, target] of replacements) {
-    text = text.replace(pattern, target);
+  if (FAST_SLANG_GATE.test(text)) {
+    for (let i = 0; i < NORMALIZE_REPLACEMENTS.length; i++) {
+      const pair = NORMALIZE_REPLACEMENTS[i];
+      text = text.replace(pair[0], pair[1]);
+    }
   }
 
   text = text.replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!text) return '';
 
-  return text
-    .split(' ')
-    .filter(Boolean)
-    .map((token) => STEM_MAP[token] || token)
-    .join(' ');
+  const parts = text.split(' ');
+  for (let i = 0; i < parts.length; i++) {
+    parts[i] = STEM_MAP[parts[i]] || parts[i];
+  }
+  return parts.join(' ');
 }
 
 function getContentTokens(normalized: string): string[] {
@@ -703,11 +786,15 @@ function detectIntentsAndProducts(
   }
 
   // Phrase-level intent cues
-  if (/\bhow much\b|\$\s*\d+|\bper piece\b|\bper unit\b|\bunit cost\b|\beach cost\b/i.test(rawText)) {
+  if (
+    /\b(how much|price range|price of|cost of|charge for|per piece|per unit|unit cost|each cost|how much is|how much are)\b|\$\s*\d+/i.test(
+      rawText
+    )
+  ) {
     intents.add('price');
   }
   if (
-    /\bhow many\b|\bminimum order\b|\bmin qty\b|\bat least how many\b|\b\d{1,5}\s*(pieces?|pcs|units?|shirts?|t ?shirts?|tees?|hoodies?|jerseys?|kits?|sets?|tracksuits?)\b/i.test(
+    /\b(how many|minimum order|smallest batch|min qty|at least how many)\b|\b\d{1,5}\s*(pieces?|pcs|units?|shirts?|t ?shirts?|tees?|hoodies?|jerseys?|kits?|sets?|tracksuits?)\b/i.test(
       rawText
     )
   ) {
@@ -716,9 +803,13 @@ function detectIntentsAndProducts(
   if (/\bt[-\s]?shirt\b/i.test(normText)) {
     products.add('tshirt');
   }
-  if (/\bleather jacket\b/i.test(normText)) {
+  if (/\bleather\s+(?:[a-z]+\s+){0,2}jackets?\b|\bleather\b/i.test(normText)) {
     products.add('leather_jacket');
     products.delete('jacket');
+  }
+  if (/\bbaseball caps?\b/i.test(normText)) {
+    products.add('cap_accessory');
+    products.delete('baseball');
   }
   if (/\b(in stock|ready to ship|ready stock|do you have|do you carry|do you sell|do you make|do you manufacture)\b/i.test(rawText)) {
     intents.add('availability');
@@ -726,7 +817,7 @@ function detectIntentsAndProducts(
   if (/\b(water[- ]?based|plastisol|puff print|screen print|heat press|heat transfer|ink|inks)\b/i.test(rawText)) {
     intents.add('printing');
   }
-  if (/\b(how long|lead time|production time|turnaround|place an order|place order)\b/i.test(rawText)) {
+  if (/\b(how long|lead time|production time|turnaround|place an order|place order|change my order|update my order)\b/i.test(rawText)) {
     intents.add('order');
   }
 
@@ -776,16 +867,6 @@ function wordBigrams(tokens: string[]): string[] {
   return pairs;
 }
 
-function charTrigrams(str: string): string[] {
-  const clean = str.replace(/\s+/g, ' ').trim();
-  if (clean.length < 3) return clean ? [clean] : [];
-  const grams: string[] = [];
-  for (let i = 0; i < clean.length - 2; i++) {
-    grams.push(clean.slice(i, i + 3));
-  }
-  return grams;
-}
-
 function setOverlapRatioFast(
   listA: string[],
   setB: Set<string>
@@ -828,12 +909,7 @@ function fuzzyTokenCoverage(tokensA: string[], tokensBList: string[], tokensBSet
 interface IndexedPhrase {
   raw: string;
   norm: string;
-  tokensBList: string[];
-  tokensBSet: Set<string>;
-  wordBigramsSet: Set<string>;
-  conceptsSet: Set<string>;
-  gramsCount: Map<string, number>;
-  gramsLength: number;
+  tokens: string[];
 }
 
 interface IndexedEntry {
@@ -851,8 +927,8 @@ interface LibrarySearchIndex {
   exactNormMap: Map<string, { entryIdx: number; rawPhrase: string }>;
   tokenToEntries: Map<string, number[]>;
   conceptToEntries: Map<string, number[]>;
-  intentToEntries: Map<string, number[]>;
-  trigramToEntries: Map<string, number[]>;
+  intentProductBuckets: Map<string, number[]>;
+  vocabTokens: string[];
 }
 
 const LIBRARY_INDEX_CACHE = new WeakMap<SalesLibraryEntry[], LibrarySearchIndex>();
@@ -867,6 +943,97 @@ function addPosting(map: Map<string, number[]>, key: string, entryIdx: number) {
   }
 }
 
+const SIMPLE_LOWER_ALPHA = /^[a-z0-9]{3,}$/;
+const SPECIAL_SHORT_NORM = new Set(['usa', 'moq', 'qty', 'pcs', 'tee', 'tees', 'ny', 'wat', 'wht', 'mch']);
+
+function indexSingleEntry(
+  entry: SalesLibraryEntry,
+  entryIdx: number,
+  exactNormMap: Map<string, { entryIdx: number; rawPhrase: string }>,
+  tokenToEntries: Map<string, number[]>,
+  conceptToEntries: Map<string, number[]>,
+  intentProductBuckets: Map<string, number[]>
+): IndexedEntry {
+  const rawPhrases = [
+    entry.customerEnglish,
+    ...entry.alternatives,
+    ...(entry.asrVariations ?? []),
+  ];
+  const phrases: IndexedPhrase[] = [];
+  for (let pIdx = 0; pIdx < rawPhrases.length; pIdx++) {
+    const raw = rawPhrases[pIdx];
+    const norm = normalizeEnglishText(raw);
+    if (!norm) continue;
+    if (!exactNormMap.has(norm)) {
+      exactNormMap.set(norm, { entryIdx, rawPhrase: raw });
+    }
+    const content = getContentTokens(norm);
+    const tokensB = content.length > 0 ? content : norm.split(' ');
+    const uniqueTokensB = Array.from(new Set(tokensB));
+
+    for (const t of uniqueTokensB) addPosting(tokenToEntries, t, entryIdx);
+    for (const c of getConcepts(content)) addPosting(conceptToEntries, c, entryIdx);
+
+    phrases.push({
+      raw,
+      norm,
+      tokens: uniqueTokensB,
+    });
+  }
+
+  const keywords: Array<{ raw: string; norm: string }> = [];
+  for (let kIdx = 0; kIdx < entry.keywords.length; kIdx++) {
+    const raw = entry.keywords[kIdx];
+    const norm =
+      SIMPLE_LOWER_ALPHA.test(raw) && !SPECIAL_SHORT_NORM.has(raw)
+        ? STEM_MAP[raw] || raw
+        : normalizeEnglishText(raw);
+    if (!norm) continue;
+    keywords.push({ raw, norm });
+    if (norm.indexOf(' ') === -1) {
+      if (!STOPWORDS.has(norm)) addPosting(tokenToEntries, norm, entryIdx);
+    } else {
+      for (const kt of norm.split(' ')) {
+        if (kt && !STOPWORDS.has(kt)) addPosting(tokenToEntries, kt, entryIdx);
+      }
+    }
+  }
+
+  // Index intents ONLY from customer phrases, keywords, and category (not follow-up words inside assistant reply!)
+  const combinedCustomerRaw = `${entry.customerEnglish} ${entry.alternatives.join(' ')} ${entry.keywords.join(' ')}`;
+  const combinedCustomerNorm =
+    phrases.map((p) => p.norm).join(' ') + ' ' + keywords.map((k) => k.norm).join(' ');
+  const { intents: entryIntents, products: entryProducts } = detectIntentsAndProducts(
+    combinedCustomerRaw,
+    combinedCustomerNorm,
+    entry.category
+  );
+
+  for (const intent of entryIntents) {
+    addPosting(intentProductBuckets, `${intent}|*`, entryIdx);
+    for (const prod of entryProducts) {
+      addPosting(intentProductBuckets, `${intent}|${prod}`, entryIdx);
+    }
+  }
+  for (const prod of entryProducts) {
+    addPosting(intentProductBuckets, `*|${prod}`, entryIdx);
+  }
+
+  const excludeNorms = (entry.excludeKeywords || [])
+    .map((kw) => normalizeEnglishText(kw))
+    .filter(Boolean);
+
+  return {
+    index: entryIdx,
+    entry,
+    excludeNorms,
+    phrases,
+    keywords,
+    entryIntents,
+    entryProducts,
+  };
+}
+
 function getIndexedLibrary(library: SalesLibraryEntry[]): LibrarySearchIndex {
   const cached = LIBRARY_INDEX_CACHE.get(library);
   if (cached) return cached;
@@ -874,112 +1041,215 @@ function getIndexedLibrary(library: SalesLibraryEntry[]): LibrarySearchIndex {
   const exactNormMap = new Map<string, { entryIdx: number; rawPhrase: string }>();
   const tokenToEntries = new Map<string, number[]>();
   const conceptToEntries = new Map<string, number[]>();
-  const intentToEntries = new Map<string, number[]>();
-  const trigramToEntries = new Map<string, number[]>();
+  const intentProductBuckets = new Map<string, number[]>();
 
-  const entries: IndexedEntry[] = library.map((entry, entryIdx) => {
-    const rawPhrases = [entry.customerEnglish, ...entry.alternatives];
-    const phrases: IndexedPhrase[] = rawPhrases
-      .map((raw) => {
-        const norm = normalizeEnglishText(raw);
-        if (!norm) return null;
-        if (!exactNormMap.has(norm)) {
-          exactNormMap.set(norm, { entryIdx, rawPhrase: raw });
-        }
-        const content = getContentTokens(norm);
-        const tokensB = content.length > 0 ? content : norm.split(' ');
-        const uniqueTokensB = Array.from(new Set(tokensB));
-        const concepts = Array.from(getConcepts(content));
-        const grams = charBigrams(norm);
-        const gramsCount = new Map<string, number>();
-        for (const g of grams) gramsCount.set(g, (gramsCount.get(g) || 0) + 1);
-
-        for (const t of uniqueTokensB) addPosting(tokenToEntries, t, entryIdx);
-        for (const c of concepts) addPosting(conceptToEntries, c, entryIdx);
-        for (const tg of charTrigrams(norm)) addPosting(trigramToEntries, tg, entryIdx);
-
-        return {
-          raw,
-          norm,
-          tokensBList: uniqueTokensB,
-          tokensBSet: new Set(uniqueTokensB),
-          wordBigramsSet: new Set(wordBigrams(norm.split(' '))),
-          conceptsSet: new Set(concepts),
-          gramsCount,
-          gramsLength: grams.length,
-        };
-      })
-      .filter((p): p is IndexedPhrase => p !== null);
-
-    const keywords = entry.keywords
-      .map((raw) => ({ raw, norm: normalizeEnglishText(raw) }))
-      .filter((k) => k.norm.length > 0);
-
-    for (const kw of keywords) {
-      for (const kt of kw.norm.split(' ')) {
-        if (kt && !STOPWORDS.has(kt)) addPosting(tokenToEntries, kt, entryIdx);
-      }
-    }
-
-    // Index intents ONLY from customer phrases, keywords, and category (not follow-up words inside assistant reply!)
-    const combinedCustomerRaw = `${entry.customerEnglish} ${entry.alternatives.join(' ')} ${entry.keywords.join(' ')}`;
-    const combinedCustomerNorm = phrases.map((p) => p.norm).join(' ') + ' ' + keywords.map((k) => k.norm).join(' ');
-    const { intents: entryIntents, products: entryProducts } = detectIntentsAndProducts(
-      combinedCustomerRaw,
-      combinedCustomerNorm,
-      entry.category
-    );
-
-    for (const intent of entryIntents) {
-      addPosting(intentToEntries, intent, entryIdx);
-    }
-
-    const excludeNorms = (entry.excludeKeywords || [])
-      .map((kw) => normalizeEnglishText(kw))
-      .filter(Boolean);
-
-    return {
-      index: entryIdx,
+  const entries: IndexedEntry[] = library.map((entry, entryIdx) =>
+    indexSingleEntry(
       entry,
-      excludeNorms,
-      phrases,
-      keywords,
-      entryIntents,
-      entryProducts,
-    };
-  });
+      entryIdx,
+      exactNormMap,
+      tokenToEntries,
+      conceptToEntries,
+      intentProductBuckets
+    )
+  );
+
+  const vocabTokens = Array.from(tokenToEntries.keys()).filter((t) => t.length >= 3);
 
   const indexObj: LibrarySearchIndex = {
     entries,
     exactNormMap,
     tokenToEntries,
     conceptToEntries,
-    intentToEntries,
-    trigramToEntries,
+    intentProductBuckets,
+    vocabTokens,
   };
   LIBRARY_INDEX_CACHE.set(library, indexObj);
   return indexObj;
 }
 
-function diceWithPrecomputedMap(
-  a: string,
-  gramsA: string[],
-  b: string,
-  gramsBCount: Map<string, number>,
-  gramsBLength: number
-): number {
-  if (!a || !b) return 0;
-  if (a === b) return 1;
-  const countsA = new Map<string, number>();
-  for (const g of gramsA) countsA.set(g, (countsA.get(g) || 0) + 1);
-  let overlap = 0;
-  for (const [g, cntB] of gramsBCount.entries()) {
-    const cntA = countsA.get(g);
-    if (cntA) {
-      overlap += cntA < cntB ? cntA : cntB;
+export async function prewarmLibraryIndexAsync(
+  library: SalesLibraryEntry[],
+  batchSize = 2000
+): Promise<void> {
+  if (LIBRARY_INDEX_CACHE.has(library)) return;
+
+  const exactNormMap = new Map<string, { entryIdx: number; rawPhrase: string }>();
+  const tokenToEntries = new Map<string, number[]>();
+  const conceptToEntries = new Map<string, number[]>();
+  const intentProductBuckets = new Map<string, number[]>();
+  const entries: IndexedEntry[] = new Array(library.length);
+
+  for (let start = 0; start < library.length; start += batchSize) {
+    const end = Math.min(library.length, start + batchSize);
+    for (let idx = start; idx < end; idx++) {
+      entries[idx] = indexSingleEntry(
+        library[idx],
+        idx,
+        exactNormMap,
+        tokenToEntries,
+        conceptToEntries,
+        intentProductBuckets
+      );
+    }
+    if (end < library.length) {
+      await new Promise((r) => setTimeout(r, 0));
     }
   }
-  return (2 * overlap) / (gramsA.length + gramsBLength);
+
+  const vocabTokens = Array.from(tokenToEntries.keys()).filter((t) => t.length >= 3);
+  LIBRARY_INDEX_CACHE.set(library, {
+    entries,
+    exactNormMap,
+    tokenToEntries,
+    conceptToEntries,
+    intentProductBuckets,
+    vocabTokens,
+  });
+}
+
+function collectCandidateIndices(
+  userTokensA: string[],
+  userConceptsArr: string[],
+  userIntents: Set<IntentType>,
+  userProducts: Set<ProductType>,
+  rawQuery: string,
+  searchIndex: LibrarySearchIndex,
+  maxCandidates = 80
+): number[] {
+  const total = searchIndex.entries.length;
+  if (total <= maxCandidates) {
+    return searchIndex.entries.map((x) => x.index);
+  }
+
+  const candidateHits = new Map<number, number>();
+  const highFreqCutoff = total > 2000 ? Math.max(4000, Math.floor(total * 0.25)) : total;
+
+  // 1. Starter curated entries (first 105) always remain reachable if high-signal product/intent overlaps
+  const activeIntents = Array.from(userIntents).filter((i) => i !== 'greeting');
+  if (activeIntents.length > 0 && userProducts.size > 0) {
+    for (const intent of activeIntents) {
+      for (const prod of userProducts) {
+        const list = searchIndex.intentProductBuckets.get(`${intent}|${prod}`);
+        if (list) {
+          const cap = Math.min(list.length, 400);
+          for (let i = 0; i < cap; i++) {
+            const idx = list[i];
+            candidateHits.set(idx, (candidateHits.get(idx) || 0) + 12);
+          }
+        }
+      }
+    }
+  } else if (userProducts.size > 0) {
+    for (const prod of userProducts) {
+      const list = searchIndex.intentProductBuckets.get(`*|${prod}`);
+      if (list) {
+        const cap = Math.min(list.length, 300);
+        for (let i = 0; i < cap; i++) {
+          const idx = list[i];
+          candidateHits.set(idx, (candidateHits.get(idx) || 0) + 8);
+        }
+      }
+    }
+  } else {
+    for (const intent of activeIntents) {
+      const list = searchIndex.intentProductBuckets.get(`${intent}|*`);
+      if (list) {
+        const cap = Math.min(list.length, 300);
+        for (let i = 0; i < cap; i++) {
+          const idx = list[i];
+          candidateHits.set(idx, (candidateHits.get(idx) || 0) + 6);
+        }
+      }
+    }
+  }
+
+  // 2. Sort tokens rarest-first (IDF priority) so high-discriminating terms dominate
+  const tokenLists = userTokensA
+    .map((t) => ({
+      token: t,
+      list: searchIndex.tokenToEntries.get(t),
+    }))
+    .filter((x): x is { token: string; list: number[] } => Boolean(x.list && x.list.length > 0))
+    .sort((a, b) => a.list.length - b.list.length);
+
+  for (const { token, list } of tokenLists) {
+    const isVeryCommon = list.length > highFreqCutoff && candidateHits.size >= 30;
+    if (isVeryCommon) continue;
+    const weight = list.length < 500 ? 7 : list.length < 3000 ? 5 : 3;
+    const cap = Math.min(list.length, 1500);
+    for (let i = 0; i < cap; i++) {
+      const idx = list[i];
+      candidateHits.set(idx, (candidateHits.get(idx) || 0) + weight);
+    }
+    if (token === 'shirt' || token === 'tshirt') {
+      const altList = searchIndex.tokenToEntries.get(token === 'shirt' ? 'tshirt' : 'shirt');
+      if (altList) {
+        const altCap = Math.min(altList.length, 800);
+        for (let i = 0; i < altCap; i++) {
+          const idx = altList[i];
+          candidateHits.set(idx, (candidateHits.get(idx) || 0) + 3);
+        }
+      }
+    }
+  }
+
+  for (const c of userConceptsArr) {
+    const list = searchIndex.conceptToEntries.get(c);
+    if (list && (list.length <= highFreqCutoff || candidateHits.size < 25)) {
+      const cap = Math.min(list.length, 600);
+      for (let i = 0; i < cap; i++) {
+        const idx = list[i];
+        candidateHits.set(idx, (candidateHits.get(idx) || 0) + 3);
+      }
+    }
+  }
+
+  // 3. Fast vocabulary fuzzy expansion when customer misspellings yield few exact tokens
+  if (candidateHits.size < 20) {
+    for (const ut of userTokensA) {
+      if (ut.length < 4 || searchIndex.tokenToEntries.has(ut)) continue;
+      for (const vt of searchIndex.vocabTokens) {
+        if (Math.abs(ut.length - vt.length) <= 2 && diceSimilarity(ut, vt) >= 0.78) {
+          const list = searchIndex.tokenToEntries.get(vt);
+          if (list) {
+            const cap = Math.min(list.length, 120);
+            for (let i = 0; i < cap; i++) {
+              const idx = list[i];
+              candidateHits.set(idx, (candidateHits.get(idx) || 0) + 4);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Always include top starter matches if query has contact details
+  if (/\S+@\S+\.\S+/.test(rawQuery) || /\+?\d[\d\s-]{6,}/.test(rawQuery)) {
+    const contactIdx = searchIndex.entries.findIndex((x) => x.entry.id === 'WL-0016');
+    if (contactIdx >= 0) candidateHits.set(contactIdx, 200);
+  }
+
+  // Always score curated WL-0001..WL-0105 core intents that overlap at all so handcrafted nuanced answers compete fairly
+  const starterCap = Math.min(105, total);
+  for (let sIdx = 0; sIdx < starterCap; sIdx++) {
+    if (!candidateHits.has(sIdx)) {
+      const starter = searchIndex.entries[sIdx];
+      let starterBoost = 0;
+      for (const ui of activeIntents) {
+        if (starter.entryIntents.has(ui)) starterBoost += 4;
+      }
+      for (const up of userProducts) {
+        if (starter.entryProducts.has(up)) starterBoost += 5;
+      }
+      if (starterBoost > 0) candidateHits.set(sIdx, starterBoost);
+    }
+  }
+
+  return Array.from(candidateHits.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, maxCandidates)
+    .map(([idx]) => idx);
 }
 
 function scoreCandidatePhrase(
@@ -987,29 +1257,26 @@ function scoreCandidatePhrase(
   userTokensA: string[],
   userWordBigrams: string[],
   userConceptsArr: string[],
-  userGrams: string[],
   cand: IndexedPhrase
 ): { score: number; isExact: boolean } {
   if (userNorm === cand.norm) return { score: 1.0, isExact: true };
 
-  const { jaccard, recallA, recallB } = setOverlapRatioFast(userTokensA, cand.tokensBSet);
+  // Compute sets lazily only for top ~80 shortlisted entries (sub-0.5ms total)
+  const candTokenSet = new Set(cand.tokens);
+  const { jaccard, recallA, recallB } = setOverlapRatioFast(userTokensA, candTokenSet);
   const fuzzyRecallA =
-    recallA >= 0.99 ? recallA : Math.max(recallA, fuzzyTokenCoverage(userTokensA, cand.tokensBList, cand.tokensBSet));
+    recallA >= 0.99 ? recallA : Math.max(recallA, fuzzyTokenCoverage(userTokensA, cand.tokens, candTokenSet));
 
-  const bigramOverlap = setOverlapRatioFast(userWordBigrams, cand.wordBigramsSet).jaccard;
+  const candWordBigramsSet = new Set(wordBigrams(cand.norm.split(' ')));
+  const bigramOverlap = setOverlapRatioFast(userWordBigrams, candWordBigramsSet).jaccard;
 
+  const candConcepts = getConcepts(cand.tokens);
   const conceptOverlap =
-    userConceptsArr.length > 0 && cand.conceptsSet.size > 0
-      ? setOverlapRatioFast(userConceptsArr, cand.conceptsSet).recallB
+    userConceptsArr.length > 0 && candConcepts.size > 0
+      ? setOverlapRatioFast(userConceptsArr, candConcepts).recallB
       : 0;
 
-  const fuzzy = diceWithPrecomputedMap(
-    userNorm,
-    userGrams,
-    cand.norm,
-    cand.gramsCount,
-    cand.gramsLength
-  );
+  const fuzzy = diceSimilarity(userNorm, cand.norm);
 
   const containsBonus =
     Math.min(userNorm.length, cand.norm.length) >= 6 &&
@@ -1154,9 +1421,7 @@ function scoreEntry(
   userContent: string[],
   userTokensA: string[],
   userWordBigrams: string[],
-  userConcepts: Set<string>,
   userConceptsArr: string[],
-  userGrams: string[],
   userIntents: Set<IntentType>,
   userProducts: Set<ProductType>,
   item: IndexedEntry
@@ -1176,7 +1441,6 @@ function scoreEntry(
       userTokensA,
       userWordBigrams,
       userConceptsArr,
-      userGrams,
       cand
     );
     if (res.score > bestPhraseScore) {
@@ -1380,65 +1644,21 @@ export function matchCustomerInput(
   const userWordBigrams = wordBigrams(effectiveNorm.split(' '));
   const userConcepts = getConcepts(userContent);
   const userConceptsArr = Array.from(userConcepts);
-  const userGrams = charBigrams(effectiveNorm);
   const { intents: userIntents, products: userProducts } = detectIntentsAndProducts(
     effectiveRaw,
     effectiveNorm
   );
 
-  // Inverted candidate pre-filtering (sub-3ms across 3,000+ entries on Android mobile)
-  const candidateHits = new Map<number, number>();
-  for (const t of userTokensA) {
-    const list = searchIndex.tokenToEntries.get(t);
-    if (list) {
-      for (const idx of list) candidateHits.set(idx, (candidateHits.get(idx) || 0) + 4);
-    }
-    if (t === 'shirt' || t === 'tshirt') {
-      const altList = searchIndex.tokenToEntries.get(t === 'shirt' ? 'tshirt' : 'shirt');
-      if (altList) {
-        for (const idx of altList) candidateHits.set(idx, (candidateHits.get(idx) || 0) + 3);
-      }
-    }
-  }
-  for (const c of userConceptsArr) {
-    const list = searchIndex.conceptToEntries.get(c);
-    if (list) {
-      for (const idx of list) candidateHits.set(idx, (candidateHits.get(idx) || 0) + 3);
-    }
-  }
-  for (const intent of userIntents) {
-    if (intent === 'greeting') continue;
-    const list = searchIndex.intentToEntries.get(intent);
-    if (list) {
-      for (const idx of list) candidateHits.set(idx, (candidateHits.get(idx) || 0) + 6);
-    }
-  }
-
-  // Fallback to char-trigrams when tokens are misspelled/noisy
-  if (candidateHits.size < 25) {
-    for (const tg of charTrigrams(effectiveNorm)) {
-      const list = searchIndex.trigramToEntries.get(tg);
-      if (list) {
-        for (const idx of list) candidateHits.set(idx, (candidateHits.get(idx) || 0) + 1);
-      }
-    }
-  }
-
-  if (/\S+@\S+\.\S+/.test(cleanRaw) || /\+?\d[\d\s-]{6,}/.test(cleanRaw)) {
-    const contactIdx = searchIndex.entries.findIndex((x) => x.entry.id === 'WL-0016');
-    if (contactIdx >= 0) candidateHits.set(contactIdx, 120);
-  }
-
-  const MAX_CANDIDATES = 180;
-  let candidateIndices: number[];
-  if (searchIndex.entries.length <= MAX_CANDIDATES) {
-    candidateIndices = searchIndex.entries.map((x) => x.index);
-  } else {
-    candidateIndices = Array.from(candidateHits.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, MAX_CANDIDATES)
-      .map(([idx]) => idx);
-  }
+  // Fast composite + IDF-ranked candidate harvesting across up to 50,000+ entries
+  const candidateIndices = collectCandidateIndices(
+    userTokensA,
+    userConceptsArr,
+    userIntents,
+    userProducts,
+    cleanRaw,
+    searchIndex,
+    80
+  );
 
   let topEntry: SalesLibraryEntry | null = null;
   let topScore = 0;
@@ -1454,9 +1674,7 @@ export function matchCustomerInput(
       userContent,
       userTokensA,
       userWordBigrams,
-      userConcepts,
       userConceptsArr,
-      userGrams,
       userIntents,
       userProducts,
       item
@@ -1553,39 +1771,27 @@ export function retrieveRelevantLibraryFacts(
     const userWordBigrams = wordBigrams(userNorm.split(' '));
     const userConcepts = getConcepts(userContent);
     const userConceptsArr = Array.from(userConcepts);
-    const userGrams = charBigrams(userNorm);
     const { intents: userIntents, products: userProducts } = detectIntentsAndProducts(seg, userNorm);
 
-    const candidateHits = new Map<number, number>();
-    for (const t of userTokensA) {
-      const list = searchIndex.tokenToEntries.get(t);
-      if (list) for (const idx of list) candidateHits.set(idx, (candidateHits.get(idx) || 0) + 4);
-    }
-    for (const c of userConceptsArr) {
-      const list = searchIndex.conceptToEntries.get(c);
-      if (list) for (const idx of list) candidateHits.set(idx, (candidateHits.get(idx) || 0) + 3);
-    }
-    for (const intent of userIntents) {
-      if (intent === 'greeting') continue;
-      const list = searchIndex.intentToEntries.get(intent);
-      if (list) for (const idx of list) candidateHits.set(idx, (candidateHits.get(idx) || 0) + 5);
-    }
+    const candidateIndices = collectCandidateIndices(
+      userTokensA,
+      userConceptsArr,
+      userIntents,
+      userProducts,
+      seg,
+      searchIndex,
+      45
+    );
 
-    const candidates = Array.from(candidateHits.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 60)
-      .map(([idx]) => searchIndex.entries[idx]);
-
-    for (const item of candidates) {
+    for (const idx of candidateIndices) {
+      const item = searchIndex.entries[idx];
       const res = scoreEntry(
         seg,
         userNorm,
         userContent,
         userTokensA,
         userWordBigrams,
-        userConcepts,
         userConceptsArr,
-        userGrams,
         userIntents,
         userProducts,
         item

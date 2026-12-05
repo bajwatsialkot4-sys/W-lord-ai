@@ -87,17 +87,86 @@ const ROBOTIC_VOICE_HINTS =
 
 export interface MicrophoneDiagnosticResult {
   ok: boolean;
-  status: 'granted' | 'denied' | 'unavailable' | 'busy' | 'insecure_context' | 'error';
+  status: 'granted' | 'denied' | 'unavailable' | 'busy' | 'insecure_context' | 'muted' | 'error';
   deviceCount: number;
+  deviceLabel: string;
+  isMuted: boolean;
+  supportedConstraints: {
+    autoGainControl: boolean;
+    noiseSuppression: boolean;
+    echoCancellation: boolean;
+  };
+  appliedSettings: {
+    autoGainControl?: boolean;
+    noiseSuppression?: boolean;
+    echoCancellation?: boolean;
+    sampleRate?: number;
+    channelCount?: number;
+  };
   message: string;
 }
 
+export interface MicrophoneCalibrationReading {
+  volumePercent: number;
+  dbfs: number;
+  peakPercent: number;
+  peakDbfs: number;
+  noiseFloorDbfs: number;
+  isTooQuiet: boolean;
+  isMuted: boolean;
+  disconnected: boolean;
+  deviceLabel: string;
+  supportedConstraints: MicrophoneDiagnosticResult['supportedConstraints'];
+  appliedSettings: MicrophoneDiagnosticResult['appliedSettings'];
+  recommendedMode: 'quiet' | 'normal' | 'noisy';
+  verdict: string;
+}
+
+export interface MicrophoneCalibrationController {
+  stop: () => Promise<void>;
+}
+
+function readAudioCapabilities(): MicrophoneDiagnosticResult['supportedConstraints'] {
+  const supported =
+    typeof navigator !== 'undefined' &&
+    navigator.mediaDevices &&
+    typeof navigator.mediaDevices.getSupportedConstraints === 'function'
+      ? (navigator.mediaDevices.getSupportedConstraints() as Record<string, boolean | undefined>)
+      : {};
+  return {
+    autoGainControl: Boolean(supported.autoGainControl),
+    noiseSuppression: Boolean(supported.noiseSuppression),
+    echoCancellation: Boolean(supported.echoCancellation),
+  };
+}
+
+function buildAudioConstraintObject(
+  supported: MicrophoneDiagnosticResult['supportedConstraints']
+): MediaTrackConstraints | boolean {
+  const audio: MediaTrackConstraints = {};
+  if (supported.echoCancellation) audio.echoCancellation = { ideal: true };
+  if (supported.noiseSuppression) audio.noiseSuppression = { ideal: true };
+  if (supported.autoGainControl) audio.autoGainControl = { ideal: true };
+  audio.channelCount = { ideal: 1 };
+  return Object.keys(audio).length > 0 ? audio : true;
+}
+
 export async function checkAndRequestMicrophone(): Promise<MicrophoneDiagnosticResult> {
+  const emptySupported = {
+    autoGainControl: false,
+    noiseSuppression: false,
+    echoCancellation: false,
+  };
+
   if (typeof window === 'undefined' || typeof navigator === 'undefined') {
     return {
       ok: false,
       status: 'unavailable',
       deviceCount: 0,
+      deviceLabel: '',
+      isMuted: false,
+      supportedConstraints: emptySupported,
+      appliedSettings: {},
       message: 'Browser audio APIs are not available in this environment.',
     };
   }
@@ -109,30 +178,46 @@ export async function checkAndRequestMicrophone(): Promise<MicrophoneDiagnosticR
       ok: false,
       status: 'insecure_context',
       deviceCount: 0,
+      deviceLabel: '',
+      isMuted: false,
+      supportedConstraints: emptySupported,
+      appliedSettings: {},
       message: 'Microphone access requires HTTPS. Please open W LORD AI over HTTPS.',
     };
   }
+
+  const supportedConstraints = readAudioCapabilities();
 
   if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
     return {
       ok: false,
       status: 'unavailable',
       deviceCount: 0,
+      deviceLabel: '',
+      isMuted: false,
+      supportedConstraints,
+      appliedSettings: {},
       message: 'This browser does not allow microphone access via getUserMedia. Please use Text Chat below.',
     };
   }
 
   let audioInputsCount = -1;
+  let firstDeviceLabel = '';
   if (typeof navigator.mediaDevices.enumerateDevices === 'function') {
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
       const audioInputs = devices.filter((d) => d.kind === 'audioinput');
       audioInputsCount = audioInputs.length;
+      firstDeviceLabel = audioInputs[0]?.label || '';
       if (audioInputsCount === 0) {
         return {
           ok: false,
           status: 'unavailable',
           deviceCount: 0,
+          deviceLabel: '',
+          isMuted: false,
+          supportedConstraints,
+          appliedSettings: {},
           message: 'No microphone was found on this device. Connect a mic or use Text Chat below.',
         };
       }
@@ -149,6 +234,10 @@ export async function checkAndRequestMicrophone(): Promise<MicrophoneDiagnosticR
           ok: false,
           status: 'denied',
           deviceCount: Math.max(0, audioInputsCount),
+          deviceLabel: firstDeviceLabel,
+          isMuted: false,
+          supportedConstraints,
+          appliedSettings: {},
           message:
             'Microphone permission is blocked in your browser settings. Allow microphone access and reload, or use Text Chat below.',
         };
@@ -161,11 +250,7 @@ export async function checkAndRequestMicrophone(): Promise<MicrophoneDiagnosticR
   let stream: MediaStream | null = null;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
+      audio: buildAudioConstraintObject(supportedConstraints),
     });
     const tracks = stream.getAudioTracks();
     if (tracks.length === 0) {
@@ -173,13 +258,61 @@ export async function checkAndRequestMicrophone(): Promise<MicrophoneDiagnosticR
         ok: false,
         status: 'unavailable',
         deviceCount: 0,
+        deviceLabel: '',
+        isMuted: false,
+        supportedConstraints,
+        appliedSettings: {},
         message: 'Microphone stream opened without an active audio input track.',
       };
     }
+
+    const activeTrack = tracks[0] as MediaStreamTrack & {
+      getSettings?: () => MediaTrackSettings & {
+        autoGainControl?: boolean;
+        noiseSuppression?: boolean;
+        echoCancellation?: boolean;
+      };
+      muted?: boolean;
+      enabled?: boolean;
+      label?: string;
+    };
+    const rawSettings =
+      typeof activeTrack.getSettings === 'function' ? activeTrack.getSettings() : {};
+    const appliedSettings = {
+      autoGainControl:
+        typeof rawSettings.autoGainControl === 'boolean' ? rawSettings.autoGainControl : undefined,
+      noiseSuppression:
+        typeof rawSettings.noiseSuppression === 'boolean' ? rawSettings.noiseSuppression : undefined,
+      echoCancellation:
+        typeof rawSettings.echoCancellation === 'boolean' ? rawSettings.echoCancellation : undefined,
+      sampleRate: typeof rawSettings.sampleRate === 'number' ? rawSettings.sampleRate : undefined,
+      channelCount:
+        typeof rawSettings.channelCount === 'number' ? rawSettings.channelCount : undefined,
+    };
+    const isMuted = Boolean(activeTrack.muted || activeTrack.enabled === false);
+    const resolvedLabel = activeTrack.label || firstDeviceLabel || 'Default Microphone';
+
+    if (isMuted) {
+      return {
+        ok: false,
+        status: 'muted',
+        deviceCount: audioInputsCount > 0 ? audioInputsCount : tracks.length,
+        deviceLabel: resolvedLabel,
+        isMuted: true,
+        supportedConstraints,
+        appliedSettings,
+        message: `Microphone (${resolvedLabel}) appears muted at the hardware or system level. Unmute it and try again.`,
+      };
+    }
+
     return {
       ok: true,
       status: 'granted',
       deviceCount: audioInputsCount > 0 ? audioInputsCount : tracks.length,
+      deviceLabel: resolvedLabel,
+      isMuted: false,
+      supportedConstraints,
+      appliedSettings,
       message: 'Microphone permission granted and audio input verified.',
     };
   } catch (err) {
@@ -189,6 +322,10 @@ export async function checkAndRequestMicrophone(): Promise<MicrophoneDiagnosticR
         ok: false,
         status: 'denied',
         deviceCount: Math.max(0, audioInputsCount),
+        deviceLabel: firstDeviceLabel,
+        isMuted: false,
+        supportedConstraints,
+        appliedSettings: {},
         message:
           'Microphone permission was denied. Allow microphone access in your browser site settings, or continue with Text Chat below.',
       };
@@ -198,6 +335,10 @@ export async function checkAndRequestMicrophone(): Promise<MicrophoneDiagnosticR
         ok: false,
         status: 'unavailable',
         deviceCount: 0,
+        deviceLabel: '',
+        isMuted: false,
+        supportedConstraints,
+        appliedSettings: {},
         message: 'No working microphone device was detected. You can use Text Chat below.',
       };
     }
@@ -206,6 +347,10 @@ export async function checkAndRequestMicrophone(): Promise<MicrophoneDiagnosticR
         ok: false,
         status: 'busy',
         deviceCount: Math.max(0, audioInputsCount),
+        deviceLabel: firstDeviceLabel,
+        isMuted: false,
+        supportedConstraints,
+        appliedSettings: {},
         message:
           'Your microphone is currently busy in another app or phone call. Close other audio apps or use Text Chat below.',
       };
@@ -214,6 +359,10 @@ export async function checkAndRequestMicrophone(): Promise<MicrophoneDiagnosticR
       ok: false,
       status: 'error',
       deviceCount: Math.max(0, audioInputsCount),
+      deviceLabel: firstDeviceLabel,
+      isMuted: false,
+      supportedConstraints,
+      appliedSettings: {},
       message: err instanceof Error ? err.message : 'Unable to access the device microphone.',
     };
   } finally {
@@ -227,6 +376,177 @@ export async function checkAndRequestMicrophone(): Promise<MicrophoneDiagnosticR
         }
       });
     }
+  }
+}
+
+export async function startMicrophoneCalibrationMonitor(callbacks: {
+  onReading: (reading: MicrophoneCalibrationReading) => void;
+  onError: (message: string) => void;
+}): Promise<MicrophoneCalibrationController | null> {
+  if (
+    typeof window === 'undefined' ||
+    typeof navigator === 'undefined' ||
+    !navigator.mediaDevices ||
+    typeof navigator.mediaDevices.getUserMedia !== 'function'
+  ) {
+    callbacks.onError('Browser audio calibration is unavailable here.');
+    return null;
+  }
+
+  const supportedConstraints = readAudioCapabilities();
+  let stream: MediaStream | null = null;
+  let audioCtx: AudioContext | null = null;
+  let intervalId: number | null = null;
+  let stopped = false;
+
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: buildAudioConstraintObject(supportedConstraints),
+    });
+    const track = stream.getAudioTracks()[0];
+    if (!track) {
+      callbacks.onError('No audio track found on selected microphone.');
+      return null;
+    }
+
+    const rawSettings = typeof track.getSettings === 'function' ? track.getSettings() : {};
+    const appliedSettings = {
+      autoGainControl:
+        typeof rawSettings.autoGainControl === 'boolean' ? rawSettings.autoGainControl : undefined,
+      noiseSuppression:
+        typeof rawSettings.noiseSuppression === 'boolean' ? rawSettings.noiseSuppression : undefined,
+      echoCancellation:
+        typeof rawSettings.echoCancellation === 'boolean' ? rawSettings.echoCancellation : undefined,
+      sampleRate: typeof rawSettings.sampleRate === 'number' ? rawSettings.sampleRate : undefined,
+      channelCount:
+        typeof rawSettings.channelCount === 'number' ? rawSettings.channelCount : undefined,
+    };
+    const deviceLabel = track.label || 'Active Microphone';
+
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) {
+      callbacks.onError('Web Audio AnalyserNode is not supported in this browser.');
+      stream.getTracks().forEach((t) => t.stop());
+      return null;
+    }
+
+    audioCtx = new AudioCtx();
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume();
+    }
+    const source = audioCtx.createMediaStreamSource(stream);
+    const analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 1024;
+    source.connect(analyser);
+
+    const buffer = new Float32Array(analyser.fftSize);
+    let peakDbfs = -90;
+    let peakPercent = 0;
+    let noiseFloorDbfs = -45;
+    let sampleTicks = 0;
+    let disconnected = false;
+
+    track.addEventListener('ended', () => {
+      disconnected = true;
+    });
+
+    const emitSample = () => {
+      if (stopped) return;
+      analyser.getFloatTimeDomainData(buffer);
+      let sumSquares = 0;
+      for (let i = 0; i < buffer.length; i++) {
+        sumSquares += buffer[i] * buffer[i];
+      }
+      const rms = Math.sqrt(sumSquares / buffer.length);
+      const dbfs = rms > 0.00001 ? Math.max(-90, Math.round(20 * Math.log10(rms))) : -90;
+      // Map [-65 dBFS .. -10 dBFS] to natural human 0..100% meter without exaggerating digital noise
+      const volumePercent = Math.max(0, Math.min(100, Math.round(((dbfs + 65) / 55) * 100)));
+
+      sampleTicks += 1;
+      if (dbfs > peakDbfs) peakDbfs = dbfs;
+      if (volumePercent > peakPercent) peakPercent = volumePercent;
+      if (sampleTicks <= 12 && dbfs < noiseFloorDbfs) {
+        noiseFloorDbfs = dbfs;
+      } else if (dbfs > -75) {
+        noiseFloorDbfs = Math.round(noiseFloorDbfs * 0.92 + Math.min(noiseFloorDbfs, dbfs) * 0.08);
+      }
+
+      const isMuted = Boolean(track.muted || !track.enabled || (sampleTicks > 18 && peakDbfs <= -82));
+      const isTooQuiet = !isMuted && sampleTicks > 16 && peakDbfs < -48;
+      const recommendedMode: 'quiet' | 'normal' | 'noisy' =
+        noiseFloorDbfs > -36 ? 'noisy' : isTooQuiet || peakDbfs < -35 ? 'quiet' : 'normal';
+
+      let verdict = 'Speak a normal English sentence to check level...';
+      if (disconnected || track.readyState === 'ended') {
+        verdict = 'Microphone disconnected during test.';
+      } else if (isMuted) {
+        verdict = 'No signal detected — microphone appears muted or blocked.';
+      } else if (sampleTicks > 14 && isTooQuiet) {
+        verdict = 'Very quiet input detected — Quiet-Speech mode recommended (speak closer if possible).';
+      } else if (noiseFloorDbfs > -36 && sampleTicks > 14) {
+        verdict = 'Background noise detected — Noisy-Room sensitivity recommended.';
+      } else if (peakPercent >= 25) {
+        verdict = 'Good speaking level detected — ready for clear live listening.';
+      }
+
+      callbacks.onReading({
+        volumePercent,
+        dbfs,
+        peakPercent,
+        peakDbfs,
+        noiseFloorDbfs,
+        isTooQuiet,
+        isMuted,
+        disconnected,
+        deviceLabel,
+        supportedConstraints,
+        appliedSettings,
+        recommendedMode,
+        verdict,
+      });
+    };
+
+    intervalId = window.setInterval(emitSample, 90);
+    emitSample();
+
+    return {
+      stop: async () => {
+        stopped = true;
+        if (intervalId !== null) {
+          window.clearInterval(intervalId);
+          intervalId = null;
+        }
+        try {
+          source.disconnect();
+        } catch {
+          // Ignore disconnect error
+        }
+        if (stream) {
+          stream.getTracks().forEach((t) => {
+            try {
+              t.stop();
+            } catch {
+              // Ignore track stop
+            }
+          });
+        }
+        if (audioCtx && audioCtx.state !== 'closed') {
+          try {
+            await audioCtx.close();
+          } catch {
+            // Ignore close error
+          }
+        }
+      },
+    };
+  } catch (err) {
+    if (stream) {
+      stream.getTracks().forEach((t) => t.stop());
+    }
+    callbacks.onError(err instanceof Error ? err.message : 'Unable to start microphone level test.');
+    return null;
   }
 }
 
@@ -588,6 +908,53 @@ export function speakNaturalEnglish(text: string, callbacks?: SpeakOptions): boo
   }
 }
 
+const DOMAIN_HINT_TERMS =
+  /\b(payoneer|hoodies?|t-?shirts?|jerseys?|tracksuits?|polo|sweatshirts?|joggers?|shorts?|jackets?|sialkot|moq|sublimation|embroidery|salman|arslan|wholesale|custom|sample|usa|uk|canada|europe|whatsapp|jersey|kits?)\b/i;
+
+const KNOWN_ASR_MISHEARINGS =
+  /\b(pay near|pay on ear|who dies|who dyes|tea shirt|seal coat|sial coat|see all coat|sub elimination|in broidery|poll oh)\b/i;
+
+/**
+ * Evaluates multiple Web Speech recognition alternatives (`maxAlternatives = 3`) so
+ * quiet speech or non-native accents recover accurate W LORD domain terminology.
+ */
+export function pickBestSpeechAlternative(result: {
+  length?: number;
+  [altIndex: number]: { transcript?: string; confidence?: number } | undefined;
+}): { transcript: string; confidence: number } {
+  const firstText = result[0]?.transcript?.trim() || '';
+  const firstConf = typeof result[0]?.confidence === 'number' ? result[0].confidence : 0.7;
+  const altCount = typeof result.length === 'number' ? Math.min(3, result.length) : 1;
+  if (altCount <= 1 || !firstText) {
+    return { transcript: firstText, confidence: firstConf };
+  }
+
+  let bestText = firstText;
+  let bestConf = firstConf;
+  let bestScore =
+    firstConf +
+    (DOMAIN_HINT_TERMS.test(firstText) ? 0.28 : 0) -
+    (KNOWN_ASR_MISHEARINGS.test(firstText) ? 0.32 : 0);
+
+  for (let i = 1; i < altCount; i++) {
+    const candidate = result[i];
+    const text = candidate?.transcript?.trim() || '';
+    if (!text) continue;
+    const conf = typeof candidate?.confidence === 'number' ? candidate.confidence : firstConf * 0.9;
+    const score =
+      conf +
+      (DOMAIN_HINT_TERMS.test(text) ? 0.28 : 0) -
+      (KNOWN_ASR_MISHEARINGS.test(text) ? 0.32 : 0);
+    if (score > bestScore + 0.05) {
+      bestScore = score;
+      bestText = text;
+      bestConf = conf;
+    }
+  }
+
+  return { transcript: bestText, confidence: bestConf };
+}
+
 /**
  * Checks whether recognized microphone text is likely speakerphone bleed of the AI's own voice
  * rather than genuine customer speech, preventing false self-interruptions.
@@ -614,4 +981,59 @@ export function isLikelyAiEchoTranscript(
     if (aiWordSet.has(w)) overlap += 1;
   }
   return overlap / heardWords.length >= 0.75;
+}
+
+/**
+ * Strips trailing words from the AI's currently spoken utterance if microphone speakerphone
+ * bleed caused them to prepend onto the start of a customer interruption.
+ */
+export function stripLeadingAiEcho(transcript: string, aiSpokenText: string): string {
+  const cleanHeard = transcript.trim();
+  const cleanAi = aiSpokenText
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleanHeard || !cleanAi) return cleanHeard;
+
+  const heardTokens = cleanHeard.split(/\s+/);
+  const aiTokens = cleanAi.split(' ');
+  const aiWindow = new Set(aiTokens.slice(-14));
+
+  let stripCount = 0;
+  while (stripCount < Math.min(4, heardTokens.length - 1)) {
+    const normTok = heardTokens[stripCount].toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (!normTok || !aiWindow.has(normTok)) break;
+    stripCount += 1;
+  }
+
+  return stripCount >= 2 ? heardTokens.slice(stripCount).join(' ').trim() : cleanHeard;
+}
+
+/**
+ * Detects incomplete trailing syntax (e.g. "I want fifty", "Can you ship to", "and also")
+ * so silence-commit gently waits extra time instead of interrupting mid-thought.
+ */
+export function isLikelyIncompleteSentence(bufferedText: string): boolean {
+  const clean = bufferedText.trim().toLowerCase().replace(/[,;:\-]+$/, '');
+  if (!clean || /[.?!]$/.test(bufferedText.trim())) return false;
+  const words = clean.split(/\s+/);
+  const last = words[words.length - 1] || '';
+  if (!last) return false;
+  if (
+    /^\d{1,4}$/.test(last) ||
+    /^(ten|fifteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)$/.test(last)
+  ) {
+    return true; // Dangling number like "I want 50..." or "I need fifty..."
+  }
+  return /^(and|or|but|so|because|if|when|with|for|to|from|in|on|at|of|about|the|a|an|my|our|your|custom|make|ship|deliver|need|want|have|do|can|could|would|please)$/.test(
+    last
+  );
+}
+
+export function isIOSDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/iPad|iPhone|iPod/i.test(ua)) return true;
+  return navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1;
 }

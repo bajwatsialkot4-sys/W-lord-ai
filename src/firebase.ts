@@ -4,7 +4,6 @@ import {
   collection,
   deleteDoc,
   doc,
-  getDoc,
   getDocFromServer,
   getDocs,
   getFirestore,
@@ -113,7 +112,7 @@ export function makeFirestoreId(prefix: string): string {
   return `${prefix}_${Date.now()}_${rand}`.replace(/[^a-zA-Z0-9_-]/g, '_');
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs = 8000): Promise<T> {
+function withTimeout<T>(promise: Promise<T>, timeoutMs = 15000): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
       reject(new Error('Network request timed out while syncing to Firebase.'));
@@ -130,6 +129,65 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs = 8000): Promise<T> {
   });
 }
 
+function isPermissionOrNotFoundError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes('permission') ||
+    msg.includes('insufficient') ||
+    msg.includes('not-found') ||
+    msg.includes('no document to update')
+  );
+}
+
+function buildConversationCreatePayload(params: {
+  ownerUid: string;
+  channel: 'live_voice' | 'text_chat';
+  status?: 'live' | 'ended';
+  durationSeconds?: number;
+  messageCount?: number;
+  summary?: Partial<ConversationSummaryData>;
+}): Record<string, unknown> {
+  const status = params.status || 'live';
+  const payload: Record<string, unknown> = {
+    ownerUid: clampStr(params.ownerUid, 128),
+    status,
+    channel: params.channel,
+    startedAt: serverTimestamp(),
+    durationSeconds: Math.max(0, Math.min(86400, Math.round(params.durationSeconds ?? 0))),
+    customerName: clampStr(params.summary?.customerName, 150),
+    customerContact: clampStr(params.summary?.customerContact, 200),
+    destinationCountry: clampStr(params.summary?.destinationCountry, 120),
+    productDiscussed: clampStr(params.summary?.productDiscussed, 300),
+    customerRequirements: clampStr(params.summary?.customerRequirements, 2000),
+    orderDiscussionSummary: clampStr(params.summary?.orderDiscussionSummary, 2000),
+    messageCount: Math.max(0, Math.min(5000, params.messageCount ?? 0)),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (status === 'ended') {
+    payload.endedAt = serverTimestamp();
+  }
+  return payload;
+}
+
+function buildMessageCreatePayload(params: {
+  conversationId: string;
+  ownerUid: string;
+  message: LiveMessage;
+}): Record<string, unknown> {
+  const { conversationId, ownerUid, message } = params;
+  return {
+    conversationId: clampStr(conversationId, 128),
+    ownerUid: clampStr(ownerUid, 128),
+    orderIndex: Math.max(0, Math.min(5000, message.orderIndex)),
+    speaker: message.speaker,
+    englishText: clampStr(message.englishText, 8000) || '(empty)',
+    urduText: clampStr(message.urduText, 8000),
+    sourceMode: message.sourceMode,
+    timestamp: serverTimestamp(),
+  };
+}
+
 export async function createFirestoreConversation(params: {
   conversationId: string;
   ownerUid: string;
@@ -138,28 +196,11 @@ export async function createFirestoreConversation(params: {
   const path = `conversations/${params.conversationId}`;
   const convRef = doc(db, 'conversations', params.conversationId);
   try {
-    await withTimeout(
-      setDoc(convRef, {
-        ownerUid: clampStr(params.ownerUid, 128),
-        status: 'live',
-        channel: params.channel,
-        startedAt: serverTimestamp(),
-        durationSeconds: 0,
-        customerName: '',
-        customerContact: '',
-        destinationCountry: '',
-        productDiscussed: '',
-        customerRequirements: '',
-        orderDiscussionSummary: '',
-        messageCount: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      })
-    );
+    await withTimeout(setDoc(convRef, buildConversationCreatePayload(params)));
   } catch (error) {
-    // If the document was already created in a prior flush, allow callers to proceed to update
+    // Only treat as already created if the SERVER actually has the parent document
     try {
-      const existingSnap = await withTimeout(getDoc(convRef), 4000);
+      const existingSnap = await withTimeout(getDocFromServer(convRef), 6000);
       if (existingSnap.exists()) {
         return;
       }
@@ -170,37 +211,151 @@ export async function createFirestoreConversation(params: {
   }
 }
 
-export async function appendFirestoreMessage(params: {
+export async function ensureFirestoreConversationExists(params: {
   conversationId: string;
   ownerUid: string;
-  message: LiveMessage;
-}): Promise<void> {
-  const { conversationId, ownerUid, message } = params;
-  const msgPath = `conversations/${conversationId}/messages/${message.id}`;
-  const msgRef = doc(db, 'conversations', conversationId, 'messages', message.id);
+  channel: 'live_voice' | 'text_chat';
+}): Promise<boolean> {
+  const path = `conversations/${params.conversationId}`;
+  const convRef = doc(db, 'conversations', params.conversationId);
   try {
-    await withTimeout(
-      setDoc(msgRef, {
-        conversationId: clampStr(conversationId, 128),
-        ownerUid: clampStr(ownerUid, 128),
-        orderIndex: Math.max(0, Math.min(5000, message.orderIndex)),
-        speaker: message.speaker,
-        englishText: clampStr(message.englishText, 8000) || '(empty)',
-        urduText: clampStr(message.urduText, 8000),
-        sourceMode: message.sourceMode,
-        timestamp: serverTimestamp(),
+    const snap = await withTimeout(getDocFromServer(convRef), 6000);
+    if (snap.exists()) {
+      return true;
+    }
+  } catch {
+    // Fall through and try creating if missing
+  }
+  try {
+    await withTimeout(setDoc(convRef, buildConversationCreatePayload(params)));
+    return true;
+  } catch (error) {
+    try {
+      const recheck = await withTimeout(getDocFromServer(convRef), 6000);
+      if (recheck.exists()) {
+        return true;
+      }
+    } catch {
+      // Fall through
+    }
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function syncConversationBatchToFirestore(params: {
+  conversationId: string;
+  ownerUid: string;
+  channel: 'live_voice' | 'text_chat';
+  status: 'live' | 'ended';
+  durationSeconds: number;
+  messageCount: number;
+  summary?: Partial<ConversationSummaryData>;
+  messages: LiveMessage[];
+}): Promise<{ createdAtomically: boolean; syncedMessageIds: string[] }> {
+  const { conversationId, ownerUid, messages } = params;
+  const convPath = `conversations/${conversationId}`;
+  const convRef = doc(db, 'conversations', conversationId);
+  const firstChunk = messages.slice(0, 400);
+  const syncedMessageIds: string[] = [];
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(
+      convRef,
+      buildConversationCreatePayload({
+        ownerUid,
+        channel: params.channel,
+        status: params.status,
+        durationSeconds: params.durationSeconds,
+        messageCount: params.messageCount,
+        summary: params.summary,
       })
     );
+    for (const msg of firstChunk) {
+      const msgRef = doc(db, 'conversations', conversationId, 'messages', msg.id);
+      batch.set(msgRef, buildMessageCreatePayload({ conversationId, ownerUid, message: msg }));
+    }
+    await withTimeout(batch.commit());
+    for (const msg of firstChunk) {
+      syncedMessageIds.push(msg.id);
+    }
+
+    // Commit any remaining messages in 400-write chunks if a long offline conversation queued >400 items
+    for (let i = 400; i < messages.length; i += 400) {
+      const chunk = messages.slice(i, i + 400);
+      const nextBatch = writeBatch(db);
+      for (const msg of chunk) {
+        const msgRef = doc(db, 'conversations', conversationId, 'messages', msg.id);
+        nextBatch.set(msgRef, buildMessageCreatePayload({ conversationId, ownerUid, message: msg }));
+      }
+      await withTimeout(nextBatch.commit());
+      for (const msg of chunk) {
+        syncedMessageIds.push(msg.id);
+      }
+    }
+
+    return { createdAtomically: true, syncedMessageIds };
   } catch (error) {
-    // Messages are immutable (allow update: if false); if already saved, treat idempotently
+    // If parent conversation already exists on the server, batch.set(convRef) hits update rules; let caller use incremental sync
     try {
-      const existingMsg = await withTimeout(getDoc(msgRef), 4000);
-      if (existingMsg.exists()) {
-        return;
+      const serverConv = await withTimeout(getDocFromServer(convRef), 6000);
+      if (serverConv.exists()) {
+        return { createdAtomically: false, syncedMessageIds: [] };
       }
     } catch {
       // Fall through to structured error reporting
     }
+    handleFirestoreError(error, OperationType.WRITE, convPath);
+  }
+}
+
+export async function appendFirestoreMessage(params: {
+  conversationId: string;
+  ownerUid: string;
+  message: LiveMessage;
+  channel?: 'live_voice' | 'text_chat';
+}): Promise<void> {
+  const { conversationId, ownerUid, message, channel } = params;
+  const msgPath = `conversations/${conversationId}/messages/${message.id}`;
+  const convRef = doc(db, 'conversations', conversationId);
+  const msgRef = doc(db, 'conversations', conversationId, 'messages', message.id);
+  const payload = buildMessageCreatePayload({ conversationId, ownerUid, message });
+
+  try {
+    await withTimeout(setDoc(msgRef, payload));
+  } catch (error) {
+    // Idempotency check against the SERVER (never local cache)
+    try {
+      const existingMsg = await withTimeout(getDocFromServer(msgRef), 6000);
+      if (existingMsg.exists()) {
+        return;
+      }
+    } catch {
+      // Continue recovery check below
+    }
+
+    // Self-heal missing parent conversation on server (e.g. stale IndexedDB remoteCreated or timed-out create)
+    if (isPermissionOrNotFoundError(error)) {
+      try {
+        const parentSnap = await withTimeout(getDocFromServer(convRef), 6000);
+        if (!parentSnap.exists()) {
+          const batch = writeBatch(db);
+          batch.set(
+            convRef,
+            buildConversationCreatePayload({
+              ownerUid,
+              channel: channel || (message.sourceMode === 'voice' ? 'live_voice' : 'text_chat'),
+            })
+          );
+          batch.set(msgRef, payload);
+          await withTimeout(batch.commit());
+          return;
+        }
+      } catch (recoveryError) {
+        handleFirestoreError(recoveryError, OperationType.CREATE, msgPath);
+      }
+    }
+
     handleFirestoreError(error, OperationType.CREATE, msgPath);
   }
 }
@@ -211,9 +366,20 @@ export async function updateFirestoreConversation(params: {
   durationSeconds?: number;
   messageCount?: number;
   summary?: Partial<ConversationSummaryData>;
+  fallbackOwnerUid?: string;
+  fallbackChannel?: 'live_voice' | 'text_chat';
 }): Promise<void> {
-  const { conversationId, status, durationSeconds, messageCount, summary } = params;
+  const {
+    conversationId,
+    status,
+    durationSeconds,
+    messageCount,
+    summary,
+    fallbackOwnerUid,
+    fallbackChannel,
+  } = params;
   const path = `conversations/${conversationId}`;
+  const convRef = doc(db, 'conversations', conversationId);
   const payload: Record<string, unknown> = {
     updatedAt: serverTimestamp(),
   };
@@ -251,8 +417,35 @@ export async function updateFirestoreConversation(params: {
   }
 
   try {
-    await updateDoc(doc(db, 'conversations', conversationId), payload);
+    await withTimeout(updateDoc(convRef, payload));
   } catch (error) {
+    if (isPermissionOrNotFoundError(error)) {
+      try {
+        const serverConv = await withTimeout(getDocFromServer(convRef), 6000);
+        if (!serverConv.exists() && fallbackOwnerUid) {
+          await withTimeout(
+            setDoc(
+              convRef,
+              buildConversationCreatePayload({
+                ownerUid: fallbackOwnerUid,
+                channel: fallbackChannel || 'live_voice',
+                status,
+                durationSeconds,
+                messageCount,
+                summary,
+              })
+            )
+          );
+          return;
+        }
+        // If already marked ended on server during an earlier flush, treat repeat end update idempotently
+        if (serverConv.exists() && serverConv.data()?.status === 'ended' && status === 'ended') {
+          return;
+        }
+      } catch {
+        // Fall through to structured error reporting
+      }
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }

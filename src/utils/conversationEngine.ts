@@ -80,17 +80,18 @@ const WORD_NUMBERS: Record<string, number> = {
 };
 
 const PRODUCT_DEFINITIONS: Array<{ regex: RegExp; en: string; ur: string }> = [
-  { regex: /\b(football|soccer)\s*(jerseys?|kits?|uniforms?|shirts?)?\b/i, en: 'football jerseys', ur: 'فٹ بال جرسیز' },
+  { regex: /\b(baseball\s+(?:caps?|hats?)|caps?|hats?|beanies?|socks?|headbands?|wristbands?|sportswear\s+accessories|kit\s+bags?)\b/i, en: 'caps & accessories', ur: 'کیپس اور ایکسیسریز' },
+  { regex: /\b(football|soccer|footy)\s*(jerseys?|kits?|uniforms?|shirts?)?\b/i, en: 'football jerseys', ur: 'فٹ بال جرسیز' },
   { regex: /\bbasketball\s*(jerseys?|kits?|uniforms?|shorts?)?\b/i, en: 'basketball uniforms', ur: 'باسکٹ بال یونیفارمز' },
-  { regex: /\b(baseball|softball)\s*(jerseys?|uniforms?)?\b/i, en: 'baseball uniforms', ur: 'بیس بال یونیفارمز' },
+  { regex: /\b(baseball|softball)(?!\s+(?:caps?|hats?))\s*(jerseys?|uniforms?|kits?)?\b/i, en: 'baseball uniforms', ur: 'بیس بال یونیفارمز' },
   { regex: /\bhockey\s*(jerseys?|uniforms?)?\b/i, en: 'hockey jerseys', ur: 'ہاکی جرسیز' },
-  { regex: /\bleather\s*jackets?\b/i, en: 'leather jackets', ur: 'لیدر جیکٹس' },
+  { regex: /\b(?:cowhide\s+|sheep\s+|genuine\s+)?leather\s*(?:biker|racing|varsity|motorcycle|motorbike)?\s*jackets?\b|\bleather\s+(?:outerwear|sleeves?)\b/i, en: 'leather jackets', ur: 'لیدر جیکٹس' },
   { regex: /\b(varsity|windbreaker|puffer|warm[- ]?up)\s*jackets?\b|\bjackets?\b/i, en: 'jackets', ur: 'جیکٹس' },
-  { regex: /\b(tracksuits?|sweatsuits?)\b/i, en: 'tracksuits', ur: 'ٹریک سوٹس' },
-  { regex: /\b(hoodies?|hoody|hoddies?)\b/i, en: 'hoodies', ur: 'ہوڈیز' },
-  { regex: /\b(sweatshirts?|crewnecks?)\b/i, en: 'sweatshirts', ur: 'سویٹ شرٹس' },
+  { regex: /\b(tracksuits?|sweatsuits?|trackies?)\b/i, en: 'tracksuits', ur: 'ٹریک سوٹس' },
+  { regex: /\b(hoodies?|hoody|hoddies?|who\s*dies?)\b/i, en: 'hoodies', ur: 'ہوڈیز' },
+  { regex: /\b(sweatshirts?|crewnecks?|jumpers?)\b/i, en: 'sweatshirts', ur: 'سویٹ شرٹس' },
   { regex: /\bpolo\s*(shirts?)?\b|\bpolos\b/i, en: 'polo shirts', ur: 'پولو شرٹس' },
-  { regex: /\b(t-?shirts?|tshrts?|tees?)\b/i, en: 'T-shirts', ur: 'ٹی شرٹس' },
+  { regex: /\b(t-?shirts?|tshrts?|tea\s*shirts?|tees?)\b/i, en: 'T-shirts', ur: 'ٹی شرٹس' },
   { regex: /\b(joggers?|sweatpants?)\b/i, en: 'joggers', ur: 'جاگرز' },
   { regex: /\bshorts?\b/i, en: 'sports shorts', ur: 'اسپورٹس شارٹس' },
   { regex: /\bjerseys?\b/i, en: 'sports jerseys', ur: 'اسپورٹس جرسیز' },
@@ -98,15 +99,16 @@ const PRODUCT_DEFINITIONS: Array<{ regex: RegExp; en: string; ur: string }> = [
 ];
 
 const COUNTRY_DEFINITIONS: Array<{ regex: RegExp; en: string; ur: string }> = [
-  { regex: /\b(usa|u\.s\.a\.?|united states|america|california|texas|florida|new york|chicago|miami)\b/i, en: 'the USA', ur: 'امریکہ (USA)' },
-  { regex: /\b(uk|u\.k\.?|united kingdom|england|britain|london|manchester)\b/i, en: 'the UK', ur: 'برطانیہ (UK)' },
-  { regex: /\bcanada\b/i, en: 'Canada', ur: 'کینیڈا' },
+  { regex: /\b(usa|u\.s\.a\.?|united states|america|california|texas|florida|new york|chicago|miami|atlanta|los angeles|new jersey)\b/i, en: 'the USA', ur: 'امریکہ (USA)' },
+  { regex: /\b(uk|u\.k\.?|united kingdom|england|britain|london|manchester|birmingham|leeds|glasgow)\b/i, en: 'the UK', ur: 'برطانیہ (UK)' },
+  { regex: /\b(canada|toronto|vancouver|ontario|montreal|calgary|alberta)\b/i, en: 'Canada', ur: 'کینیڈا' },
   { regex: /\baustralia\b/i, en: 'Australia', ur: 'آسٹریلیا' },
   { regex: /\bgermany\b/i, en: 'Germany', ur: 'جرمنی' },
   { regex: /\bfrance\b/i, en: 'France', ur: 'فرانس' },
   { regex: /\bitaly\b/i, en: 'Italy', ur: 'اٹلی' },
   { regex: /\bspain\b/i, en: 'Spain', ur: 'اسپین' },
-  { regex: /\bnetherlands|holland\b/i, en: 'the Netherlands', ur: 'نیدرلینڈز' },
+  { regex: /\bbelgium\b/i, en: 'Belgium', ur: 'بیلجیم' },
+  { regex: /\bnetherlands|holland|amsterdam\b/i, en: 'the Netherlands', ur: 'نیدرلینڈز' },
   { regex: /\b(europe|eu)\b/i, en: 'Europe', ur: 'یورپ' },
   { regex: /\b(uae|dubai|abu dhabi)\b/i, en: 'the UAE', ur: 'متحدہ عرب امارات' },
   { regex: /\b(saudi|ksa|riyadh)\b/i, en: 'Saudi Arabia', ur: 'سعودی عرب' },
@@ -257,8 +259,12 @@ function updateMemoryFromTurn(
     if (fMatch) next.fabricPreference = fMatch[1];
   }
 
+  const textWithoutEmail = customerText.replace(
+    /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g,
+    ' '
+  );
   for (const country of COUNTRY_DEFINITIONS) {
-    if (country.regex.test(customerText)) {
+    if (country.regex.test(textWithoutEmail)) {
       next.destinationCountry = country.en;
       next.destinationUrdu = country.ur;
       break;
@@ -484,17 +490,43 @@ function isBotIdentityQuestion(text: string): boolean {
   );
 }
 
+function resolveContextualReferences(
+  cleanText: string,
+  prevMemory: ConversationMemory
+): { resolvedText: string; usedContextProduct: boolean } {
+  if (!prevMemory.product) {
+    return { resolvedText: cleanText, usedContextProduct: false };
+  }
+  // If current turn already names a garment explicitly, leave untouched
+  const alreadyNamesProduct = PRODUCT_DEFINITIONS.some((p) => p.regex.test(cleanText));
+  if (alreadyNamesProduct) {
+    return { resolvedText: cleanText, usedContextProduct: false };
+  }
+  const hasPronounRef = /\b(it|that one|that item|this item|those|them|these|this design|the same|same design)\b/i.test(
+    cleanText
+  );
+  if (!hasPronounRef) {
+    return { resolvedText: cleanText, usedContextProduct: false };
+  }
+  const resolved = cleanText
+    .replace(/\b(that one|that item|this item|this design|the same|same design|those|them)\b/gi, prevMemory.product)
+    .replace(/\b(for|about|on|ship|make|price|cost|is|of)\s+it\b/gi, `$1 ${prevMemory.product}`);
+
+  return { resolvedText: resolved, usedContextProduct: true };
+}
+
 export function composeContextualSalesReply(
   customerText: string,
   prevMemory: ConversationMemory,
   library: SalesLibraryEntry[] = STARTER_SALES_LIBRARY
 ): ContextualReplyResult {
   const clean = customerText.trim();
+  const { resolvedText, usedContextProduct } = resolveContextualReferences(clean, prevMemory);
   const { memory, quantityChanged } = updateMemoryFromTurn(prevMemory, clean);
 
-  // Run fast full-turn + multi-clause matching across the library
-  const primaryMatch = matchCustomerInput(clean, library);
-  const clauses = splitClausesForMultiIntent(clean);
+  // Run fast full-turn + multi-clause matching across the library (using resolved pronoun context when applicable)
+  const primaryMatch = matchCustomerInput(resolvedText, library);
+  const clauses = splitClausesForMultiIntent(resolvedText);
   const clauseMatches: MatchResult[] = [];
   const seenIds = new Set<string>();
   if (primaryMatch.entryId) seenIds.add(primaryMatch.entryId);
@@ -574,13 +606,13 @@ export function composeContextualSalesReply(
   // Mark greeted once substantive business conversation begins
   memory.greeted = true;
 
-  // Detect transactional intents present in this turn
+  // Detect transactional & emotional/support intents present in this turn
   const asksPrice =
-    /\b(price|cost|rate|quote|quotation|how much|discount|usd|dollar)\b/i.test(clean) ||
+    /\b(price|cost|rate|quote|quotation|how much|charge for|cost of|price range|discount|usd|dollar)\b/i.test(clean) ||
     allCategories.has('pricing_quotations_negotiation') ||
     allCategories.has('pricing_quotation');
   const asksMoq =
-    /\b(moq|minimum|at least how many)\b/i.test(clean) ||
+    /\b(moq|minimum|smallest batch|min qty|at least how many)\b/i.test(clean) ||
     allCategories.has('moq_wholesale_inquiries') ||
     allCategories.has('moq_wholesale');
   const asksShipping =
@@ -593,14 +625,96 @@ export function composeContextualSalesReply(
     allCategories.has('payment_payoneer_billing') ||
     allCategories.has('payment_payoneer');
   const asksSample = /\b(sample|prototype|mockup)\b/i.test(clean);
-  const asksCertification = /\b(iso|bsci|oeko|certif|legit|verify)\b/i.test(clean);
+  const asksTechnicalOrCustom =
+    /\b(sublimat|embroid|screen\s*print|puff\s*print|dtf|dtg|fabric|gsm|cotton|polyester|fleece|french\s*terry|size|chart|pantone|label|tag|startup|lead\s*time|turnaround|how\s+long|crest|patch|twill|chenille|3d|process|workflow|cut\s+and\s+sew|pilling|shrink|fade|bleed|inspection)\b/i.test(
+      clean
+    );
+  const asksChannelOrIntro =
+    /\b(whatsapp|instagram|tiktok|facebook|social\s*media|reels|salman\s*sports|arslan\s*sports|salman\s*fkt|w\s*lord\s*market|scam|scammed|trust|guarantee\s+delivery)\b/i.test(
+      clean
+    );
+  const asksCertification = /\b(iso|bsci|oeko|certif)\b/i.test(clean);
+  const isAngryOrFrustrated =
+    /\b(ridiculous|unacceptable|stop wasting|frustrated|furious|upset|angry|annoyed|terrible service|horrible|fed up|sick of)\b/i.test(
+      clean
+    ) || allCategories.has('angry_customers');
+  const hasDelayedResponseComplaint =
+    /\b(nobody replied|anyone replied|waiting since|been waiting|waiting hours?|waiting days?|taking so long|haven['’]?t heard back|did you miss my|no reply|no response|still waiting)\b/i.test(
+      clean
+    ) || allCategories.has('delayed_responses');
+  const asksOrderChange =
+    /\b(change (?:my|the|our) (?:order|size|quantity|color|logo)|modify (?:my|our) order|update my shipment|update my address|add \d+ more|add .* extra|switch .* on my order|revise (?:my|our) size|edit my existing order)\b/i.test(
+      clean
+    ) || allCategories.has('order_changes');
+  const isConfusedBuyer =
+    /\b(confused|keep it simple|don['’]?t understand|do not understand|first time buying|beginner|too many options|not sure where to start|guide me step by step|lost with)\b/i.test(
+      clean
+    ) || allCategories.has('customer_confusion');
   const hasComplaint =
-    /\b(damage|defect|missing|shortage|wrong|return|refund|delay|late|broken|crack|peel)\b/i.test(clean);
+    /\b(damage|defect|missing|shortage|wrong|return|refund|exchange|remake|faulty|delay|overdue|late|broken|crack|peel|crooked|smudge|torn)\b/i.test(
+      clean
+    );
+  const asksOrderUpdate =
+    /\b(where is my order|order update|order status|already placed an order|left sialkot|tracking number been sent)\b/i.test(
+      clean
+    );
 
   const sentences: string[] = [];
   const urduParts: string[] = [];
 
-  // Special direct handling for certification, complaints, or closing
+  if (isAngryOrFrustrated) {
+    return {
+      responseEnglish:
+        'I completely understand your frustration, and I am genuinely sorry for this experience. Please share your name, contact info, and order issue so I can escalate it straight to our business owner right now.',
+      responseUrdu:
+        'میں آپ کی ناراضگی کو پوری طرح سمجھتی ہوں اور اس تکلیف پر معذرت خواہ ہوں۔ براہِ کرم اپنا نام، رابطہ اور مسئلے کی تفصیل بتائیں تاکہ میں ابھی اونر تک پہنچا کر فوری حل کرواؤں۔',
+      customerUrduTranslation: buildCustomerUrduTranslation(clean, primaryMatch),
+      matchResult: primaryMatch,
+      matchedEntryIds: Array.from(seenIds),
+      updatedMemory: memory,
+    };
+  }
+
+  if (hasDelayedResponseComplaint) {
+    return {
+      responseEnglish:
+        'I sincerely apologize for keeping you waiting on a reply. Please share your name, WhatsApp or email, and what you asked about so I can flag it for immediate priority follow-up by our owner.',
+      responseUrdu:
+        'جواب میں تاخیر کے لیے دل سے معذرت خواہ ہیں۔ براہِ کرم اپنا نام، واٹس ایپ یا ای میل اور سوال بتائیں تاکہ اونر فوری ترجیحی جواب دے سکیں۔',
+      customerUrduTranslation: buildCustomerUrduTranslation(clean, primaryMatch),
+      matchResult: primaryMatch,
+      matchedEntryIds: Array.from(seenIds),
+      updatedMemory: memory,
+    };
+  }
+
+  if (asksOrderChange) {
+    return {
+      responseEnglish:
+        'No problem—please share the exact change to your quantity, sizes, color, logo, or address along with your contact info. I will pass it urgently to our owner and production team to check your cutting stage.',
+      responseUrdu:
+        'کوئی مسئلہ نہیں—براہِ کرم مقدار، سائزز، رنگ، لوگو یا پتے کی تبدیلی اور اپنا رابطہ بتائیں۔ میں فوری طور پر اونر اور پروڈکشن ٹیم کو کٹنگ اسٹیج چیک کرنے کے لیے بھیج دوں گی۔',
+      customerUrduTranslation: buildCustomerUrduTranslation(clean, primaryMatch),
+      matchResult: primaryMatch,
+      matchedEntryIds: Array.from(seenIds),
+      updatedMemory: memory,
+    };
+  }
+
+  if (isConfusedBuyer && !asksPrice && !asksMoq && !asksShipping) {
+    return {
+      responseEnglish:
+        'No worries at all—let us keep it super simple! Just tell me which garment you want, roughly how many pieces, and your destination country, and our team will guide you on sizing, logos, and verified owner pricing step by step.',
+      responseUrdu:
+        'بالکل پریشان نہ ہوں—ہم اسے بہت آسان رکھتے ہیں! بس یہ بتائیں کہ کون سی پروڈکٹ، اندازاً کتنی مقدار اور کس ملک میں بھیجنا ہے، باقی سائز، لوگو اور قیمت میں ہم قدم بہ قدم مدد کریں گے۔',
+      customerUrduTranslation: buildCustomerUrduTranslation(clean, primaryMatch),
+      matchResult: primaryMatch,
+      matchedEntryIds: Array.from(seenIds),
+      updatedMemory: memory,
+    };
+  }
+
+  // Special direct handling for certification, complaints, order updates, or closing
   if (asksCertification) {
     return {
       responseEnglish:
@@ -617,9 +731,22 @@ export function composeContextualSalesReply(
   if (hasComplaint) {
     return {
       responseEnglish:
-        "I'm really sorry to hear there's an issue. Please share your order details and what happened, and I will pass it straight to our owner and team so we can review and resolve it quickly.",
+        "I'm really sorry to hear there's an issue. Please share your order details, contact info, and what happened, and I will pass it straight to our owner and team so we can review and resolve it quickly.",
       responseUrdu:
-        'اس مسئلے کے بارے میں سن کر افسوس ہوا۔ براہِ کرم اپنے آرڈر کی تفصیل اور مسئلہ بتائیں تاکہ میں فوری طور پر اونر اور ٹیم تک پہنچا کر حل کروا سکوں۔',
+        'اس مسئلے کے بارے میں سن کر افسوس ہوا۔ براہِ کرم اپنے آرڈر کی تفصیل، رابطہ نمبر اور مسئلہ بتائیں تاکہ میں فوری طور پر اونر اور ٹیم تک پہنچا کر حل کروا سکوں۔',
+      customerUrduTranslation: buildCustomerUrduTranslation(clean, primaryMatch),
+      matchResult: primaryMatch,
+      matchedEntryIds: Array.from(seenIds),
+      updatedMemory: memory,
+    };
+  }
+
+  if (asksOrderUpdate) {
+    return {
+      responseEnglish:
+        'I do not have live factory floor tracking here, so I will not guess your status. Please share your name, email or WhatsApp number, and order reference so our owner can send an accurate update right away.',
+      responseUrdu:
+        'میرے پاس یہاں لائیو آرڈر ٹریکنگ تک رسائی نہیں، اس لیے براہِ کرم اپنا نام، ای میل یا واٹس ایپ اور آرڈر ریفرنس شیئر کریں تاکہ ہمارے اونر فوری طور پر درست اپ ڈیٹ فراہم کریں۔',
       customerUrduTranslation: buildCustomerUrduTranslation(clean, primaryMatch),
       matchResult: primaryMatch,
       matchedEntryIds: Array.from(seenIds),
@@ -660,7 +787,13 @@ export function composeContextualSalesReply(
     sentences.push(`Got it, I've updated your quantity to ${memory.quantity} for the ${itemName}.`);
     urduParts.push(`جی بالکل، میں نے ${memory.productUrdu || 'آرڈر'} کی مقدار تبدیل کر کے ${memory.quantity} کر دی ہے۔`);
   } else if (
-    (memory.orderType && /\b(club|team|business|company|brand|wholesale|retail|store)\b/i.test(clean) && !asksPrice && !asksShipping && !asksMoq)
+    memory.orderType &&
+    /\b(club|team|business|company|brand|wholesale|retail|store)\b/i.test(clean) &&
+    !asksPrice &&
+    !asksShipping &&
+    !asksMoq &&
+    !asksTechnicalOrCustom &&
+    !asksChannelOrIntro
   ) {
     const label =
       memory.orderType === 'team'
@@ -671,7 +804,7 @@ export function composeContextualSalesReply(
     const desc = buildProductDescriptor(memory);
     sentences.push(desc ? `Got it — ${label} for ${desc}.` : `Got it, noted for ${label}.`);
     urduParts.push(`سمجھ گئی، ${memory.productUrdu || 'آرڈر'} کی تفصیل نوٹ کر لی گئی ہے۔`);
-  } else if (memory.logoStatus && /\b(vector|file|ready|need design|help with design|already have)\b/i.test(clean) && !asksPrice && !asksShipping) {
+  } else if (memory.logoStatus && /\b(vector|file|ready|need design|help with design|already have)\b/i.test(clean) && !asksPrice && !asksShipping && !asksTechnicalOrCustom && !asksChannelOrIntro) {
     sentences.push(
       memory.logoStatus === 'has_file'
         ? 'Perfect, having your logo file ready makes setup much faster.'
@@ -688,7 +821,9 @@ export function composeContextualSalesReply(
     !asksMoq &&
     !asksShipping &&
     !asksPayment &&
-    !asksSample
+    !asksSample &&
+    !asksTechnicalOrCustom &&
+    !asksChannelOrIntro
   ) {
     const desc = buildProductDescriptor(memory) || 'your custom apparel';
     const v = pickNonRepeatingVariant(memory, 'product_ack', PRODUCT_ACK_VARIATIONS.map((fn) => fn(desc)));
@@ -697,7 +832,21 @@ export function composeContextualSalesReply(
     urduParts.push(`جی ہاں، ہم ${memory.productUrdu || 'کسٹم ملبوسات'} تیار کر سکتے ہیں۔`);
   }
 
-  // Answer specific transactional questions asked in this turn
+  // Answer specific transactional questions asked in this turn (referencing remembered/active product when helpful)
+  if (
+    sentences.length === 0 &&
+    memory.product &&
+    !quantityChanged &&
+    (usedContextProduct || asksPrice || asksMoq) &&
+    (asksPrice || asksMoq || asksShipping || asksTechnicalOrCustom)
+  ) {
+    const topicLabel =
+      (asksPrice || asksMoq) && memory.quantity && memory.quantity.includes(memory.product.split(' ')[0])
+        ? memory.quantity
+        : memory.product;
+    sentences.push(`For ${topicLabel},`);
+  }
+
   if (asksMoq) {
     const v = pickNonRepeatingVariant(memory, 'moq', MOQ_HANDOFF_VARIATIONS);
     memory.usedVariationIndices = v.updatedIndices;
@@ -734,24 +883,32 @@ export function composeContextualSalesReply(
     urduParts.push('پروڈکٹ کے مطابق سیمپل اور تصاویر کا انتظام کیا جا سکتا ہے، جس کی شرائط اونر کنفرم کریں گے۔');
   }
 
-  // Retrieve additional verified library facts if printing/fabric/sizing/startup/private-label was asked
-  const asksTechnicalOrCustom =
-    /\b(sublimat|embroid|screen\s*print|puff\s*print|dtf|dtg|fabric|gsm|cotton|polyester|fleece|size|chart|pantone|label|tag|startup|lead\s*time|turnaround|how\s+long)\b/i.test(
-      clean
-    );
-
-  if (asksTechnicalOrCustom && sentences.length < 2) {
-    const extraFacts = retrieveRelevantLibraryFacts(clean, library, 2);
-    for (const fact of extraFacts) {
-      if (!seenIds.has(fact.entry.id)) seenIds.add(fact.entry.id);
-      const firstSentence = fact.entry.approvedResponseEnglish
+  // Retrieve additional verified library facts for customization, fabric, process, WhatsApp, or social inquiries
+  if ((asksTechnicalOrCustom || asksChannelOrIntro) && sentences.length < 2) {
+    if (primaryMatch.matched && primaryMatch.confidence >= 72) {
+      const replyFirst = primaryMatch.responseEnglish
         .replace(/\?[^?]*$/, '.')
-        .split(/(?<=[.!?])\s+/)[0]
-        ?.trim();
-      if (firstSentence && !sentences.some((s) => s.includes(firstSentence.slice(0, 24)))) {
-        sentences.push(firstSentence);
-        urduParts.push(fact.entry.responseUrdu.split('۔')[0]?.trim() + '۔');
-        break;
+        .split(/(?<=[.!?])\s+/)
+        .slice(0, 2)
+        .join(' ')
+        .trim();
+      if (replyFirst && !sentences.some((s) => s.includes(replyFirst.slice(0, 24)))) {
+        sentences.push(replyFirst);
+        urduParts.push(primaryMatch.responseUrdu.split('۔').slice(0, 2).join('۔').trim() + '۔');
+      }
+    } else {
+      const extraFacts = retrieveRelevantLibraryFacts(clean, library, 2);
+      for (const fact of extraFacts) {
+        if (!seenIds.has(fact.entry.id)) seenIds.add(fact.entry.id);
+        const firstSentence = fact.entry.approvedResponseEnglish
+          .replace(/\?[^?]*$/, '.')
+          .split(/(?<=[.!?])\s+/)[0]
+          ?.trim();
+        if (firstSentence && !sentences.some((s) => s.includes(firstSentence.slice(0, 24)))) {
+          sentences.push(firstSentence);
+          urduParts.push(fact.entry.responseUrdu.split('۔')[0]?.trim() + '۔');
+          break;
+        }
       }
     }
   }
@@ -838,12 +995,19 @@ export function composeContextualSalesReply(
     followUpUrdu = 'جب آپ کوٹیشن کے لیے تیار ہوں تو اپنا نام اور ای میل یا واٹس ایپ نمبر شیئر کر دیں۔';
   }
 
-  // Combine all answered facts cleanly (up to 4) and add at most one follow-up if reply isn't already dense
-  const maxFacts = sentences.slice(0, 4);
-  const coreEnglish = maxFacts.join(' ');
-  const includeFollowUp = followUp && maxFacts.length <= 3;
+  // Combine answered facts cleanly (up to 2-3 concise spoken sentences) + at most one natural follow-up
+  const normalizedSentences = sentences
+    .join(' ')
+    .replace(/,\s+(?!I\b|I['’]|MOQ\b|Payoneer\b)([A-Z])/g, (_, ch: string) => `, ${ch.toLowerCase()}`)
+    .trim();
+  const splitClean = normalizedSentences
+    .split(/(?<=[.!?])\s+/)
+    .filter(Boolean)
+    .slice(0, 3);
+  const coreEnglish = splitClean.join(' ');
+  const includeFollowUp = Boolean(followUp && splitClean.length <= 2);
   const finalEnglish = includeFollowUp ? `${coreEnglish} ${followUp}`.trim() : coreEnglish;
-  const finalUrdu = [...urduParts.slice(0, 4), includeFollowUp ? followUpUrdu : '']
+  const finalUrdu = [...urduParts.slice(0, 3), includeFollowUp ? followUpUrdu : '']
     .filter(Boolean)
     .join(' ');
 

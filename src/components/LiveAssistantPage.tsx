@@ -20,6 +20,8 @@ import {
   Wifi,
   WifiOff,
   Download,
+  Activity,
+  RotateCcw,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { signInWithPopup } from 'firebase/auth';
@@ -28,11 +30,12 @@ import {
   createFirestoreConversation,
   googleProvider,
   makeFirestoreId,
+  syncConversationBatchToFirestore,
   updateFirestoreConversation,
   auth,
 } from '../firebase';
 import { getLibraryArchitectureMeta, STARTER_SALES_LIBRARY } from '../data/salesLibrary';
-import { matchCustomerInput } from '../utils/matchingEngine';
+import { matchCustomerInput, prewarmLibraryIndexAsync } from '../utils/matchingEngine';
 import {
   composeContextualSalesReply,
   createInitialConversationMemory,
@@ -45,15 +48,24 @@ import {
   checkOnDeviceEnglishAvailability,
   detectBrowserVoiceCapabilities,
   installOnDeviceEnglishPack,
+  isIOSDevice,
   isLikelyAiEchoTranscript,
+  isLikelyIncompleteSentence,
+  pickBestSpeechAlternative,
   speakNaturalEnglish,
+  startMicrophoneCalibrationMonitor,
   stopBrowserSpeech,
+  stripLeadingAiEcho,
   type BrowserSpeechRecognition,
+  type MicrophoneCalibrationController,
+  type MicrophoneCalibrationReading,
   type OnDeviceSpeechAvailability,
 } from '../utils/browserSpeech';
+import { loadFullKnowledgeBaseInBackground } from '../utils/knowledgeLoader';
 import {
-  cacheSalesLibraryOffline,
+  cacheSalesLibraryInBatches,
   enqueueLocalMessage,
+  getBrowserStorageQuotaEstimate,
   getPendingSyncSnapshot,
   isConversationRemoteCreated,
   loadCachedSalesLibraryOffline,
@@ -62,7 +74,13 @@ import {
   markMessageSynced,
   upsertLocalConversation,
 } from '../utils/offlineStorage';
-import type { LiveConnectionState, LiveMessage, MatchResult, SalesLibraryEntry } from '../types';
+import type {
+  LiveConnectionState,
+  LiveMessage,
+  MatchResult,
+  MicrophoneSensitivityMode,
+  SalesLibraryEntry,
+} from '../types';
 
 interface LiveAssistantPageProps {
   user: User | null;
@@ -82,6 +100,8 @@ const QUICK_TEST_QUESTIONS = [
 const VOICE_PREF_KEY = 'wlord_preferred_voice_uri';
 const SILENCE_PREF_KEY = 'wlord_silence_window_ms';
 const RATE_PREF_KEY = 'wlord_speech_rate';
+const MIC_SENSITIVITY_KEY = 'wlord_mic_sensitivity';
+const REC_LANG_KEY = 'wlord_rec_lang';
 
 function readStoredNumber(key: string, fallback: number): number {
   if (typeof window === 'undefined') return fallback;
@@ -101,6 +121,11 @@ function readStoredString(key: string): string {
   } catch {
     return '';
   }
+}
+
+function readStoredSensitivity(): MicrophoneSensitivityMode {
+  const val = readStoredString(MIC_SENSITIVITY_KEY);
+  return val === 'quiet' || val === 'noisy' || val === 'normal' ? val : 'normal';
 }
 
 export function LiveAssistantPage({
@@ -134,12 +159,25 @@ export function LiveAssistantPage({
     readStoredString(VOICE_PREF_KEY)
   );
   const [silenceWindowMs, setSilenceWindowMs] = useState<number>(() =>
-    readStoredNumber(SILENCE_PREF_KEY, 900)
+    readStoredNumber(SILENCE_PREF_KEY, 1000)
   );
   const [speechRate, setSpeechRate] = useState<number>(() => readStoredNumber(RATE_PREF_KEY, 0.97));
+  const [micSensitivity, setMicSensitivity] = useState<MicrophoneSensitivityMode>(() =>
+    readStoredSensitivity()
+  );
+  const [recognitionLang, setRecognitionLang] = useState<string>(
+    () => readStoredString(REC_LANG_KEY) || 'en-US'
+  );
+  const [quietSpeechHint, setQuietSpeechHint] = useState(false);
   const [onDeviceSpeechStatus, setOnDeviceSpeechStatus] =
     useState<OnDeviceSpeechAvailability>('unsupported');
   const [installingVoicePack, setInstallingVoicePack] = useState(false);
+
+  // Microphone Test & Calibration state (runs only when user opens test outside live calls)
+  const [isCalibratingMic, setIsCalibratingMic] = useState(false);
+  const [micReading, setMicReading] = useState<MicrophoneCalibrationReading | null>(null);
+  const [micCalibrationError, setMicCalibrationError] = useState('');
+  const [isTestingDrawerVoice, setIsTestingDrawerVoice] = useState(false);
 
   // Offline / Slow Network & Sync Queue State
   const [isOnline, setIsOnline] = useState<boolean>(
@@ -148,6 +186,8 @@ export function LiveAssistantPage({
   const [isSlowNetwork, setIsSlowNetwork] = useState(false);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [localLibraryCached, setLocalLibraryCached] = useState(false);
+  const [storageInfoText, setStorageInfoText] = useState('');
+  const [loadedKbEntries, setLoadedKbEntries] = useState<SalesLibraryEntry[]>(STARTER_SALES_LIBRARY);
 
   // Test Mode state
   const [testInput, setTestInput] = useState('');
@@ -155,7 +195,7 @@ export function LiveAssistantPage({
   const [isTestingVoice, setIsTestingVoice] = useState(false);
 
   const voiceCaps = useMemo(() => detectBrowserVoiceCapabilities(), []);
-  const libraryMeta = useMemo(() => getLibraryArchitectureMeta(), []);
+  const libraryMeta = useMemo(() => getLibraryArchitectureMeta(loadedKbEntries), [loadedKbEntries]);
 
   const voiceAnalysis = useMemo(
     () =>
@@ -169,15 +209,19 @@ export function LiveAssistantPage({
   // Mutable refs for real-time audio state machine, utterance buffering & sync
   const activeLibraryRef = useRef<SalesLibraryEntry[]>(STARTER_SALES_LIBRARY);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const calibrationCtrlRef = useRef<MicrophoneCalibrationController | null>(null);
   const restartTimerRef = useRef<number | null>(null);
   const recognitionStartTimeoutRef = useRef<number | null>(null);
   const silenceTimerRef = useRef<number | null>(null);
   const isCallActiveRef = useRef(false);
+  const isRecognizingRef = useRef(false);
+  const isRestartingRef = useRef(false);
   const isAiSpeakingRef = useRef(false);
   const aiSpeakingUntilMsRef = useRef(0);
   const currentAiUtteranceRef = useRef('');
   const consecutiveNoSpeechRef = useRef(0);
   const consecutiveRecErrorsRef = useRef(0);
+  const transientNetworkRetryRef = useRef(0);
   const fatalRecStoppedRef = useRef(false);
   const forceLocalSpeechRef = useRef(false);
 
@@ -185,6 +229,8 @@ export function LiveAssistantPage({
   const pendingFinalPartsRef = useRef<string[]>([]);
   const lastInterimTextRef = useRef('');
   const lastVoiceEnergyMsRef = useRef(0);
+  const lastCommittedNormRef = useRef('');
+  const lastCommittedAtRef = useRef(0);
 
   // Conversation Memory for multi-turn context without repeated greetings/questions
   const conversationMemoryRef = useRef<ConversationMemory>(createInitialConversationMemory());
@@ -195,6 +241,8 @@ export function LiveAssistantPage({
   const silenceWindowRef = useRef(silenceWindowMs);
   const preferredVoiceURIRef = useRef(preferredVoiceURI);
   const speechRateRef = useRef(speechRate);
+  const micSensitivityRef = useRef(micSensitivity);
+  const recognitionLangRef = useRef(recognitionLang);
   const isOnlineRef = useRef(isOnline);
   const onDeviceSpeechStatusRef = useRef(onDeviceSpeechStatus);
   const userRef = useRef(user);
@@ -209,16 +257,32 @@ export function LiveAssistantPage({
   const retryCountRef = useRef(0);
   const retryTimerRef = useRef<number | null>(null);
 
-  // Warm up in-memory index + cache library in IndexedDB on mount
+  // Warm up starter index immediately (0ms boot), then load all 50,000 entries asynchronously in background
   useEffect(() => {
     void (async () => {
-      const stats = await cacheSalesLibraryOffline(STARTER_SALES_LIBRARY);
+      const stats = await cacheSalesLibraryInBatches(STARTER_SALES_LIBRARY, 40);
       const cached = await loadCachedSalesLibraryOffline();
       if (cached && cached.length >= STARTER_SALES_LIBRARY.length) {
+        await prewarmLibraryIndexAsync(cached, 2000);
         activeLibraryRef.current = cached;
+      } else {
+        await prewarmLibraryIndexAsync(activeLibraryRef.current, 2000);
       }
-      matchCustomerInput('', activeLibraryRef.current);
       setLocalLibraryCached(stats.cached);
+
+      // Hydrate full 50,000-entry KB from IndexedDB or /kb/*.json without blocking UI
+      const fullKb = await loadFullKnowledgeBaseInBackground();
+      if (fullKb.entries.length > activeLibraryRef.current.length) {
+        await prewarmLibraryIndexAsync(fullKb.entries, 2000);
+        activeLibraryRef.current = fullKb.entries;
+        setLoadedKbEntries(fullKb.entries);
+        setLocalLibraryCached(true);
+      }
+
+      const quota = await getBrowserStorageQuotaEstimate();
+      if (quota.supported) {
+        setStorageInfoText(`${quota.usageMB} MB used / ${quota.quotaMB} MB browser quota`);
+      }
     })();
     void getPendingSyncSnapshot().then((snap) => setPendingSyncCount(snap.pendingCount));
     void checkOnDeviceEnglishAvailability().then((status) => {
@@ -355,6 +419,24 @@ export function LiveAssistantPage({
   }, [speechRate]);
 
   useEffect(() => {
+    micSensitivityRef.current = micSensitivity;
+    try {
+      window.localStorage.setItem(MIC_SENSITIVITY_KEY, micSensitivity);
+    } catch {
+      // Ignore storage error
+    }
+  }, [micSensitivity]);
+
+  useEffect(() => {
+    recognitionLangRef.current = recognitionLang;
+    try {
+      window.localStorage.setItem(REC_LANG_KEY, recognitionLang);
+    } catch {
+      // Ignore storage error
+    }
+  }, [recognitionLang]);
+
+  useEffect(() => {
     userRef.current = user;
     if (user && isOnlineRef.current) {
       void flushPendingToFirestore(user);
@@ -363,7 +445,7 @@ export function LiveAssistantPage({
 
   useEffect(() => {
     let timer: number | undefined;
-    if (liveState === 'listening' || liveState === 'ai_speaking') {
+    if (liveState === 'listening' || liveState === 'processing' || liveState === 'ai_speaking') {
       timer = window.setInterval(() => {
         if (startedAtMsRef.current) {
           setElapsedSeconds(Math.floor((Date.now() - startedAtMsRef.current) / 1000));
@@ -375,12 +457,65 @@ export function LiveAssistantPage({
     };
   }, [liveState]);
 
+  // Monitor mid-call microphone disconnect or revoked permissions cleanly
+  useEffect(() => {
+    if (typeof navigator === 'undefined') return undefined;
+    const handleDeviceChange = async () => {
+      if (!isCallActiveRef.current || !navigator.mediaDevices?.enumerateDevices) return;
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const hasAudioInput = devices.some((d) => d.kind === 'audioinput');
+        if (!hasAudioInput) {
+          failVoiceSession(
+            'Microphone disconnected',
+            'Your microphone was disconnected during the call. Reconnect a microphone and tap Retry Voice Listening, or use Text Chat below.'
+          );
+        }
+      } catch {
+        // Ignore device enumeration failure
+      }
+    };
+
+    const mediaDevices = navigator.mediaDevices;
+    mediaDevices?.addEventListener?.('devicechange', handleDeviceChange);
+
+    let permStatus: PermissionStatus | null = null;
+    const handlePermChange = () => {
+      if (permStatus?.state === 'denied' && isCallActiveRef.current) {
+        failVoiceSession(
+          'Microphone permission revoked',
+          'Microphone permission was revoked while listening. Re-enable permission in your browser settings, or use Text Chat below.'
+        );
+      }
+    };
+    if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+      void navigator.permissions
+        .query({ name: 'microphone' as PermissionName })
+        .then((status) => {
+          permStatus = status;
+          permStatus.addEventListener?.('change', handlePermChange);
+        })
+        .catch(() => {
+          // Ignore unsupported Permissions API query
+        });
+    }
+
+    return () => {
+      mediaDevices?.removeEventListener?.('devicechange', handleDeviceChange);
+      permStatus?.removeEventListener?.('change', handlePermChange);
+    };
+  }, []);
+
   useEffect(() => {
     return () => {
       isCallActiveRef.current = false;
       clearSilenceTimer();
       if (retryTimerRef.current !== null) {
         window.clearTimeout(retryTimerRef.current);
+      }
+      if (calibrationCtrlRef.current) {
+        void calibrationCtrlRef.current.stop();
+        calibrationCtrlRef.current = null;
       }
       stopRecognitionInstance();
       stopBrowserSpeech();
@@ -426,11 +561,18 @@ export function LiveAssistantPage({
 
   function scheduleSilenceCommit() {
     clearSilenceTimer();
-    const waitMs = Math.max(700, Math.min(1800, silenceWindowRef.current));
+    const currentPreview = [...pendingFinalPartsRef.current, lastInterimTextRef.current]
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+    const incompleteExtra = isLikelyIncompleteSentence(currentPreview) ? 650 : 0;
+    const quietExtra = micSensitivityRef.current === 'quiet' ? 180 : 0;
+    const baseWindow = silenceWindowRef.current + quietExtra + incompleteExtra;
+    const waitMs = Math.max(700, Math.min(2200, baseWindow));
     silenceTimerRef.current = window.setTimeout(() => {
       silenceTimerRef.current = null;
       const now = Date.now();
-      const recentSpeech = now - lastVoiceEnergyMsRef.current < 320;
+      const recentSpeech = now - lastVoiceEnergyMsRef.current < 340;
       const hasAnyText =
         pendingFinalPartsRef.current.length > 0 || lastInterimTextRef.current.trim().length > 0;
       if (!hasAnyText) return;
@@ -450,6 +592,8 @@ export function LiveAssistantPage({
       window.clearTimeout(restartTimerRef.current);
       restartTimerRef.current = null;
     }
+    isRestartingRef.current = false;
+    isRecognizingRef.current = false;
     if (recognitionRef.current) {
       const rec = recognitionRef.current;
       recognitionRef.current = null;
@@ -475,8 +619,10 @@ export function LiveAssistantPage({
     if (restartTimerRef.current !== null) {
       window.clearTimeout(restartTimerRef.current);
     }
+    isRestartingRef.current = true;
     restartTimerRef.current = window.setTimeout(() => {
       restartTimerRef.current = null;
+      isRestartingRef.current = false;
       if (!isCallActiveRef.current || !micOnRef.current || fatalRecStoppedRef.current) return;
       if (strictEchoGuardRef.current && isAiSpeakingRef.current) return;
       startRecognitionSession();
@@ -486,6 +632,8 @@ export function LiveAssistantPage({
   function failVoiceSession(statusText: string, detailMessage: string) {
     fatalRecStoppedRef.current = true;
     isCallActiveRef.current = false;
+    isRecognizingRef.current = false;
+    isRestartingRef.current = false;
     clearSilenceTimer();
     stopRecognitionInstance();
     setInterimCustomer('');
@@ -497,14 +645,15 @@ export function LiveAssistantPage({
   function startRecognitionSession() {
     if (!voiceCaps.recognitionConstructor) return;
     if (!isCallActiveRef.current || !micOnRef.current || fatalRecStoppedRef.current) return;
-    if (recognitionRef.current) return;
+    if (recognitionRef.current || isRecognizingRef.current) return;
 
     try {
       const recognition = new voiceCaps.recognitionConstructor();
-      recognition.continuous = true;
+      // iOS Safari webkitSpeechRecognition drops streams in continuous=true; restart seamlessly in onend on iOS
+      recognition.continuous = !isIOSDevice();
       recognition.interimResults = true;
-      recognition.lang = 'en-US';
-      recognition.maxAlternatives = 1;
+      recognition.lang = recognitionLangRef.current || 'en-US';
+      recognition.maxAlternatives = 3;
 
       const useLocalOnly =
         forceLocalSpeechRef.current ||
@@ -514,20 +663,21 @@ export function LiveAssistantPage({
       }
 
       recognitionRef.current = recognition;
+      isRecognizingRef.current = true;
 
       clearRecognitionStartTimeout();
       recognitionStartTimeoutRef.current = window.setTimeout(() => {
         recognitionStartTimeoutRef.current = null;
         if (recognitionRef.current === recognition && isCallActiveRef.current) {
-          // Prevent stuck 'connecting' state if browser silently dropped start()
+          // Recover smoothly if the browser speech service stalled on startup
           stopRecognitionInstance();
-          if (consecutiveRecErrorsRef.current < 2) {
+          if (consecutiveRecErrorsRef.current < 4) {
             consecutiveRecErrorsRef.current += 1;
-            scheduleRecognitionRestart(300);
+            scheduleRecognitionRestart(450 * consecutiveRecErrorsRef.current);
           } else {
             failVoiceSession(
-              'Speech recognition did not start',
-              'Browser speech recognition did not respond. Please verify microphone permission or use Text Chat below.'
+              'Speech recognition did not respond',
+              'Browser speech recognition did not respond. Tap Retry Voice Listening or continue using Text Chat below.'
             );
           }
         }
@@ -535,12 +685,17 @@ export function LiveAssistantPage({
 
       recognition.onstart = () => {
         clearRecognitionStartTimeout();
+        isRecognizingRef.current = true;
+        isRestartingRef.current = false;
         consecutiveRecErrorsRef.current = 0;
+        transientNetworkRetryRef.current = 0;
         if (isCallActiveRef.current && !isAiSpeakingRef.current) {
           setLiveState('listening');
           setStatusMessage(
             useLocalOnly
               ? 'Listening offline (on-device English)...'
+              : micSensitivityRef.current === 'quiet'
+              ? 'Listening patiently (Quiet-Speech sensitivity)...'
               : 'Listening patiently...'
           );
         }
@@ -561,14 +716,29 @@ export function LiveAssistantPage({
       recognition.onresult = (event) => {
         if (!isCallActiveRef.current || !micOnRef.current) return;
         consecutiveRecErrorsRef.current = 0;
+        consecutiveNoSpeechRef.current = 0;
+        transientNetworkRetryRef.current = 0;
+        setQuietSpeechHint(false);
 
         let interimChunk = '';
         const finalChunks: string[] = [];
 
         for (let i = event.resultIndex; i < event.results.length; i++) {
           const result = event.results[i];
-          const text = result[0]?.transcript?.trim() || '';
+          const picked = pickBestSpeechAlternative(result);
+          const text = picked.transcript.trim();
           if (!text) continue;
+
+          // In noisy-room mode, filter accidental <3-char single low-confidence sound pops
+          if (
+            micSensitivityRef.current === 'noisy' &&
+            !result.isFinal &&
+            text.length < 3 &&
+            picked.confidence < 0.35
+          ) {
+            continue;
+          }
+
           if (result.isFinal) {
             finalChunks.push(text);
           } else {
@@ -576,12 +746,12 @@ export function LiveAssistantPage({
           }
         }
 
-        const combinedThisEvent = [...finalChunks, interimChunk].filter(Boolean).join(' ').trim();
+        let combinedThisEvent = [...finalChunks, interimChunk].filter(Boolean).join(' ').trim();
         if (!combinedThisEvent) return;
 
         // While AI is speaking:
         // - In Strict Echo Guard mode, ignore speakerphone pickup until TTS finishes + brief tail
-        // - In Smart Barge-In mode, filter obvious self-echo and immediately interrupt on real customer speech
+        // - In Smart Barge-In mode, filter obvious self-echo, strip leading bleed words, and immediately interrupt
         if (isAiSpeakingRef.current || Date.now() < aiSpeakingUntilMsRef.current) {
           if (strictEchoGuardRef.current) {
             return;
@@ -589,18 +759,29 @@ export function LiveAssistantPage({
           if (isLikelyAiEchoTranscript(combinedThisEvent, currentAiUtteranceRef.current)) {
             return;
           }
-          if (combinedThisEvent.length >= 2) {
+          const cleanedInterruption = stripLeadingAiEcho(
+            combinedThisEvent,
+            currentAiUtteranceRef.current
+          );
+          const minInterruptChars = micSensitivityRef.current === 'quiet' ? 2 : 3;
+          if (cleanedInterruption.length >= minInterruptChars) {
+            const spokenSoFar = currentAiUtteranceRef.current;
             handleInterruptAi(true);
+            for (let fi = 0; fi < finalChunks.length; fi++) {
+              finalChunks[fi] = stripLeadingAiEcho(finalChunks[fi], spokenSoFar);
+            }
+            interimChunk = stripLeadingAiEcho(interimChunk, spokenSoFar);
+            combinedThisEvent = cleanedInterruption;
           } else {
             return;
           }
         }
 
-        consecutiveNoSpeechRef.current = 0;
         lastVoiceEnergyMsRef.current = Date.now();
 
         if (finalChunks.length > 0) {
           for (const chunk of finalChunks) {
+            if (!chunk) continue;
             const last = pendingFinalPartsRef.current[pendingFinalPartsRef.current.length - 1];
             // Prevent duplicate cumulative chunks emitted by some Android Chrome builds
             if (last !== chunk && !(last && chunk.startsWith(last) && chunk.length > last.length)) {
@@ -642,12 +823,19 @@ export function LiveAssistantPage({
           if (onDeviceSpeechStatusRef.current === 'available' && !forceLocalSpeechRef.current) {
             forceLocalSpeechRef.current = true;
             stopRecognitionInstance();
-            scheduleRecognitionRestart(250);
+            scheduleRecognitionRestart(300);
+            return;
+          }
+          // Retry brief browser ASR network hiccups up to 3 times before dropping to Text Chat
+          if (isOnlineRef.current && transientNetworkRetryRef.current < 3) {
+            transientNetworkRetryRef.current += 1;
+            stopRecognitionInstance();
+            scheduleRecognitionRestart(550 * transientNetworkRetryRef.current);
             return;
           }
           failVoiceSession(
             'Speech recognition needs internet',
-            'Browser speech-to-text requires an internet connection on this device unless an on-device English pack is installed. You can continue using Text Chat below offline.'
+            'Browser speech-to-text could not reach the speech service. Check your connection or use Text Chat below offline.'
           );
           return;
         }
@@ -655,7 +843,7 @@ export function LiveAssistantPage({
           if (useLocalOnly && isOnlineRef.current) {
             forceLocalSpeechRef.current = false;
             stopRecognitionInstance();
-            scheduleRecognitionRestart(250);
+            scheduleRecognitionRestart(300);
             return;
           }
           failVoiceSession(
@@ -665,15 +853,19 @@ export function LiveAssistantPage({
           return;
         }
         if (event.error === 'no-speech') {
+          // Silent pauses are normal in customer support calls; never end the live call on silence
           consecutiveNoSpeechRef.current += 1;
+          if (consecutiveNoSpeechRef.current >= 2) {
+            setQuietSpeechHint(true);
+          }
           return;
         }
         if (event.error === 'aborted') {
           consecutiveRecErrorsRef.current += 1;
-          if (consecutiveRecErrorsRef.current >= 6) {
+          if (consecutiveRecErrorsRef.current >= 12) {
             failVoiceSession(
-              'Voice recognition stopped',
-              'Voice recognition was interrupted repeatedly by the browser. Tap Start Live Conversation to retry, or use Text Chat below.'
+              'Voice recognition interrupted',
+              'Voice recognition stopped after repeated browser interruptions. Tap Retry Voice Listening or use Text Chat below.'
             );
           }
         }
@@ -681,11 +873,12 @@ export function LiveAssistantPage({
 
       recognition.onend = () => {
         clearRecognitionStartTimeout();
+        isRecognizingRef.current = false;
         if (recognitionRef.current === recognition) {
           recognitionRef.current = null;
         }
 
-        // If browser ended recognition while buffered text exists, ensure silence timer flushes it cleanly
+        // Flush any buffered customer words cleanly even across browser idle resets
         if (
           (pendingFinalPartsRef.current.length > 0 || lastInterimTextRef.current.trim()) &&
           silenceTimerRef.current === null
@@ -699,15 +892,15 @@ export function LiveAssistantPage({
           !fatalRecStoppedRef.current &&
           !(strictEchoGuardRef.current && isAiSpeakingRef.current)
         ) {
-          if (consecutiveNoSpeechRef.current >= 12) {
-            failVoiceSession(
-              'Listening paused (no audio detected)',
-              'No speech was detected after several cycles. Tap Start Live Conversation when ready, or use Text Chat below.'
-            );
-            return;
-          }
+          // Continuous listening until user ends the call or revokes mic: gentle backoff on idle resets
           const restartDelay =
-            consecutiveNoSpeechRef.current > 2 ? 1200 : consecutiveNoSpeechRef.current > 0 ? 750 : 350;
+            consecutiveRecErrorsRef.current > 0
+              ? Math.min(1800, 400 * Math.pow(2, Math.min(3, consecutiveRecErrorsRef.current - 1)))
+              : consecutiveNoSpeechRef.current > 2
+              ? 900
+              : consecutiveNoSpeechRef.current > 0
+              ? 600
+              : 320;
           scheduleRecognitionRestart(restartDelay);
         }
       };
@@ -715,12 +908,25 @@ export function LiveAssistantPage({
       recognition.start();
     } catch (err) {
       recognitionRef.current = null;
+      isRecognizingRef.current = false;
       clearRecognitionStartTimeout();
+      const errName = err instanceof Error ? err.name : '';
+      // Transient InvalidStateError during browser teardown is recovered cleanly with backoff
+      if (
+        (errName === 'InvalidStateError' || /already started/i.test(String(err))) &&
+        consecutiveRecErrorsRef.current < 5 &&
+        isCallActiveRef.current &&
+        micOnRef.current
+      ) {
+        consecutiveRecErrorsRef.current += 1;
+        scheduleRecognitionRestart(Math.min(1500, 400 * consecutiveRecErrorsRef.current));
+        return;
+      }
       failVoiceSession(
         'Could not start speech recognition',
         err instanceof Error
-          ? `${err.message} You can continue using Text Chat below.`
-          : 'Could not start browser speech recognition. You can continue using Text Chat below.'
+          ? `${err.message} You can retry or continue using Text Chat below.`
+          : 'Could not start browser speech recognition. You can retry or continue using Text Chat below.'
       );
     }
   }
@@ -745,21 +951,50 @@ export function LiveAssistantPage({
         return;
       }
 
+      const msgsByConv = new Map<string, typeof snap.messages>();
+      for (const msgRec of snap.messages) {
+        const list = msgsByConv.get(msgRec.conversationId) || [];
+        list.push(msgRec);
+        msgsByConv.set(msgRec.conversationId, list);
+      }
+
+      const handledConvIds = new Set<string>();
+      const syncedMsgIds = new Set<string>();
+
+      // Create brand-new conversations atomically alongside their queued messages
       for (const conv of snap.conversations) {
         if (conv.remoteCreated) {
           createdRemoteConvIdsRef.current.add(conv.id);
         } else if (!createdRemoteConvIdsRef.current.has(conv.id)) {
-          await createFirestoreConversation({
+          const convMsgs = msgsByConv.get(conv.id) || [];
+          const batchResult = await syncConversationBatchToFirestore({
             conversationId: conv.id,
             ownerUid: activeUser.uid,
             channel: conv.channel,
+            status: conv.status,
+            durationSeconds: conv.durationSeconds,
+            messageCount: conv.messageCount,
+            summary: conv.summary,
+            messages: convMsgs.map((m) => m.message),
           });
           createdRemoteConvIdsRef.current.add(conv.id);
           await markConversationRemoteCreated(conv.id);
+
+          if (batchResult.createdAtomically) {
+            for (const msgId of batchResult.syncedMessageIds) {
+              syncedMsgIds.add(msgId);
+              await markMessageSynced(msgId);
+            }
+            if (batchResult.syncedMessageIds.length === convMsgs.length) {
+              await markConversationSynced(conv.id);
+              handledConvIds.add(conv.id);
+            }
+          }
         }
       }
 
       for (const msgRec of snap.messages) {
+        if (syncedMsgIds.has(msgRec.id)) continue;
         if (!createdRemoteConvIdsRef.current.has(msgRec.conversationId)) {
           const alreadyCreated = await isConversationRemoteCreated(msgRec.conversationId);
           if (alreadyCreated) {
@@ -778,17 +1013,23 @@ export function LiveAssistantPage({
           conversationId: msgRec.conversationId,
           ownerUid: activeUser.uid,
           message: msgRec.message,
+          channel: msgRec.message.sourceMode === 'voice' ? 'live_voice' : 'text_chat',
         });
+        createdRemoteConvIdsRef.current.add(msgRec.conversationId);
+        await markConversationRemoteCreated(msgRec.conversationId);
         await markMessageSynced(msgRec.id);
       }
 
       for (const conv of snap.conversations) {
+        if (handledConvIds.has(conv.id)) continue;
         await updateFirestoreConversation({
           conversationId: conv.id,
           status: conv.status,
           durationSeconds: conv.durationSeconds,
           messageCount: conv.messageCount,
           summary: conv.summary,
+          fallbackOwnerUid: activeUser.uid,
+          fallbackChannel: conv.channel,
         });
         await markConversationSynced(conv.id);
       }
@@ -935,8 +1176,26 @@ export function LiveAssistantPage({
     const clean = englishText.trim();
     if (!clean) return;
 
+    // Duplicate final emission guard for Android Chrome cumulative buffers
+    const normKey = clean.toLowerCase().replace(/\s+/g, ' ');
+    const now = Date.now();
+    if (
+      sourceMode === 'voice' &&
+      normKey === lastCommittedNormRef.current &&
+      now - lastCommittedAtRef.current < 2500
+    ) {
+      return;
+    }
+    lastCommittedNormRef.current = normKey;
+    lastCommittedAtRef.current = now;
+
     if (!startedAtMsRef.current) {
-      startedAtMsRef.current = Date.now();
+      startedAtMsRef.current = now;
+    }
+
+    if (isCallActiveRef.current && !isAiSpeakingRef.current) {
+      setLiveState('processing');
+      setStatusMessage('Processing your question...');
     }
 
     const composed = composeContextualSalesReply(
@@ -969,23 +1228,44 @@ export function LiveAssistantPage({
     // Speak immediately without waiting for any database/network calls!
     if (speakerOnRef.current && (sourceMode === 'voice' || isCallActiveRef.current)) {
       speakAssistantReply(composed.responseEnglish);
+    } else if (isCallActiveRef.current) {
+      setLiveState('listening');
+      setStatusMessage(
+        micOnRef.current ? 'Listening patiently...' : 'Microphone muted — Tap Mic ON or type below'
+      );
     }
 
     await saveMessageLocallyAndSyncInBackground(customerMsg);
     await saveMessageLocallyAndSyncInBackground(assistantMsg);
   }
 
+  async function stopCalibrationMonitorIfActive() {
+    if (calibrationCtrlRef.current) {
+      await calibrationCtrlRef.current.stop();
+      calibrationCtrlRef.current = null;
+    }
+    setIsCalibratingMic(false);
+  }
+
   async function startLiveConversation() {
-    if (liveState === 'connecting' || liveState === 'listening' || liveState === 'ai_speaking') {
+    if (
+      liveState === 'connecting' ||
+      liveState === 'listening' ||
+      liveState === 'processing' ||
+      liveState === 'ai_speaking'
+    ) {
       return;
     }
 
+    await stopCalibrationMonitorIfActive();
     setErrorMsg('');
     setSyncNotice('');
+    setQuietSpeechHint(false);
     fatalRecStoppedRef.current = false;
     forceLocalSpeechRef.current = false;
     consecutiveNoSpeechRef.current = 0;
     consecutiveRecErrorsRef.current = 0;
+    transientNetworkRetryRef.current = 0;
 
     if (isOnlineRef.current) {
       void onRefreshFirestore();
@@ -1010,7 +1290,7 @@ export function LiveAssistantPage({
     }
 
     setLiveState('connecting');
-    setStatusMessage('Checking microphone access...');
+    setStatusMessage('Checking microphone & audio constraints...');
 
     const micDiag = await checkAndRequestMicrophone();
     if (!micDiag.ok) {
@@ -1019,6 +1299,8 @@ export function LiveAssistantPage({
       setStatusMessage(
         micDiag.status === 'denied'
           ? 'Microphone permission denied'
+          : micDiag.status === 'muted'
+          ? 'Microphone muted'
           : micDiag.status === 'unavailable'
           ? 'No microphone detected'
           : 'Microphone unavailable'
@@ -1034,6 +1316,8 @@ export function LiveAssistantPage({
       messagesRef.current = [];
       pendingFinalPartsRef.current = [];
       lastInterimTextRef.current = '';
+      lastCommittedNormRef.current = '';
+      lastCommittedAtRef.current = 0;
       conversationMemoryRef.current = createInitialConversationMemory();
       setMessages([]);
       setElapsedSeconds(0);
@@ -1055,6 +1339,7 @@ export function LiveAssistantPage({
     clearSilenceTimer();
     pendingFinalPartsRef.current = [];
     lastInterimTextRef.current = '';
+    setQuietSpeechHint(false);
     stopRecognitionInstance();
     stopBrowserSpeech();
     setInterimCustomer('');
@@ -1170,6 +1455,56 @@ export function LiveAssistantPage({
     }
   }
 
+  async function handleToggleMicCalibration() {
+    if (isCalibratingMic) {
+      await stopCalibrationMonitorIfActive();
+      return;
+    }
+    if (isCallActiveRef.current) {
+      setMicCalibrationError('End the live call first before testing hardware microphone levels.');
+      return;
+    }
+    setMicCalibrationError('');
+    setMicReading(null);
+    setIsCalibratingMic(true);
+    const ctrl = await startMicrophoneCalibrationMonitor({
+      onReading: (reading) => setMicReading(reading),
+      onError: (msg) => {
+        setMicCalibrationError(msg);
+        setIsCalibratingMic(false);
+      },
+    });
+    if (ctrl) {
+      calibrationCtrlRef.current = ctrl;
+    } else {
+      setIsCalibratingMic(false);
+    }
+  }
+
+  function handleTestDrawerVoice() {
+    if (isTestingDrawerVoice) {
+      stopBrowserSpeech();
+      setIsTestingDrawerVoice(false);
+      return;
+    }
+    if (!voiceCaps.speechSynthesisSupported) {
+      setErrorMsg('English Text-to-Speech is unavailable in this browser.');
+      return;
+    }
+    setIsTestingDrawerVoice(true);
+    speakNaturalEnglish(
+      'Hello, welcome to W Lord Market. How can I help with your custom sportswear order today?',
+      {
+        voiceURI: preferredVoiceURIRef.current || null,
+        preferLocal: !isOnline,
+        rate: speechRate,
+        pitch: 1.03,
+        onEnd: () => setIsTestingDrawerVoice(false),
+        onError: () => setIsTestingDrawerVoice(false),
+      }
+    );
+  }
+
   async function handleConnectGoogleSync() {
     setErrorMsg('');
     try {
@@ -1180,7 +1515,10 @@ export function LiveAssistantPage({
   }
 
   const isLiveActive =
-    liveState === 'connecting' || liveState === 'listening' || liveState === 'ai_speaking';
+    liveState === 'connecting' ||
+    liveState === 'listening' ||
+    liveState === 'processing' ||
+    liveState === 'ai_speaking';
 
   return (
     <div className="max-w-4xl mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-4">
@@ -1235,7 +1573,7 @@ export function LiveAssistantPage({
               className={`font-semibold ${
                 liveState === 'listening' || liveState === 'ai_speaking'
                   ? 'text-emerald-700'
-                  : liveState === 'connecting'
+                  : liveState === 'connecting' || liveState === 'processing'
                   ? 'text-amber-700'
                   : liveState === 'error'
                   ? 'text-rose-700'
@@ -1244,6 +1582,8 @@ export function LiveAssistantPage({
             >
               {liveState === 'listening'
                 ? 'Listening'
+                : liveState === 'processing'
+                ? 'Processing'
                 : liveState === 'ai_speaking'
                 ? 'Speaking'
                 : liveState === 'connecting'
@@ -1452,10 +1792,10 @@ export function LiveAssistantPage({
               </div>
             </div>
 
-            {/* Compact Voice & Smart Listening Settings Drawer */}
+            {/* Compact Voice, Mic Sensitivity & Calibration Settings Drawer */}
             {showVoiceSettings && (
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-3 text-xs">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
                   <label className="space-y-1 block">
                     <span className="font-medium text-slate-700 block">
                       Female Support Voice
@@ -1481,6 +1821,34 @@ export function LiveAssistantPage({
                   </label>
 
                   <label className="space-y-1 block">
+                    <span className="font-medium text-slate-700 block">Buyer Accent / ASR</span>
+                    <select
+                      value={recognitionLang}
+                      onChange={(e) => setRecognitionLang(e.target.value)}
+                      className="w-full min-h-[38px] px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-slate-800"
+                    >
+                      <option value="en-US">English (US / Global)</option>
+                      <option value="en-GB">English (UK / Britain)</option>
+                      <option value="en-CA">English (Canada)</option>
+                      <option value="en-AU">English (Australia)</option>
+                      <option value="en-IN">English (South Asia)</option>
+                    </select>
+                  </label>
+
+                  <label className="space-y-1 block">
+                    <span className="font-medium text-slate-700 block">Mic Sensitivity</span>
+                    <select
+                      value={micSensitivity}
+                      onChange={(e) => setMicSensitivity(e.target.value as MicrophoneSensitivityMode)}
+                      className="w-full min-h-[38px] px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-slate-800"
+                    >
+                      <option value="quiet">Quiet Speech (Soft voice / Far mic)</option>
+                      <option value="normal">Normal (Balanced Default)</option>
+                      <option value="noisy">Noisy Room (Suppress ambient spikes)</option>
+                    </select>
+                  </label>
+
+                  <label className="space-y-1 block">
                     <span className="font-medium text-slate-700 block">
                       Pause Wait Before Reply
                     </span>
@@ -1490,9 +1858,9 @@ export function LiveAssistantPage({
                       className="w-full min-h-[38px] px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-slate-800"
                     >
                       <option value={800}>800 ms (Responsive)</option>
-                      <option value={900}>900 ms (Balanced Default)</option>
-                      <option value={1100}>1100 ms (Patient)</option>
-                      <option value={1400}>1400 ms (Long Pauses)</option>
+                      <option value={1000}>1000 ms (Balanced Default)</option>
+                      <option value={1200}>1200 ms (Patient)</option>
+                      <option value={1500}>1500 ms (Long Pauses)</option>
                     </select>
                   </label>
 
@@ -1510,6 +1878,139 @@ export function LiveAssistantPage({
                   </label>
                 </div>
 
+                {/* Microphone Test & Calibration + Quick Voice Test */}
+                <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-semibold text-slate-800">
+                        Microphone Test &amp; Calibration
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        Checks hardware volume, muted status, and noise floor. (Browser SpeechRecognition manages its own internal gain.)
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleTestDrawerVoice}
+                        className="min-h-[34px] px-3 py-1 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg inline-flex items-center gap-1.5"
+                      >
+                        {isTestingDrawerVoice ? (
+                          <>
+                            <Square className="w-3 h-3 text-rose-600" />
+                            Stop Sample
+                          </>
+                        ) : (
+                          <>
+                            <Play className="w-3 h-3 text-teal-700" />
+                            Test Female Voice
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleMicCalibration()}
+                        className={`min-h-[34px] px-3 py-1 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 ${
+                          isCalibratingMic
+                            ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                            : 'bg-teal-700 hover:bg-teal-800 text-white'
+                        }`}
+                      >
+                        <Activity className="w-3.5 h-3.5" />
+                        {isCalibratingMic ? 'Stop Mic Test' : 'Test & Calibrate Mic'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {micCalibrationError && (
+                    <div className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">
+                      {micCalibrationError}
+                    </div>
+                  )}
+
+                  {micReading && (
+                    <div className="space-y-2 pt-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-medium text-slate-700 truncate">
+                          Input: {micReading.deviceLabel}
+                        </span>
+                        <span className="font-mono tabular-nums text-slate-600">
+                          Level {micReading.volumePercent}% ({micReading.dbfs} dBFS · Peak{' '}
+                          {micReading.peakDbfs} dBFS · Floor {micReading.noiseFloorDbfs} dBFS)
+                        </span>
+                      </div>
+                      <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full transition-all duration-75 ${
+                            micReading.isMuted
+                              ? 'bg-rose-500'
+                              : micReading.isTooQuiet
+                              ? 'bg-amber-500'
+                              : 'bg-emerald-600'
+                          }`}
+                          style={{ width: `${micReading.volumePercent}%` }}
+                        />
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span
+                          className={
+                            micReading.isMuted || micReading.disconnected
+                              ? 'text-rose-700 font-medium'
+                              : micReading.isTooQuiet
+                              ? 'text-amber-700 font-medium'
+                              : 'text-emerald-700 font-medium'
+                          }
+                        >
+                          {micReading.verdict}
+                        </span>
+                        {micReading.recommendedMode !== micSensitivity && (
+                          <button
+                            type="button"
+                            onClick={() => setMicSensitivity(micReading.recommendedMode)}
+                            className="px-2.5 py-1 bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-800 font-medium rounded-md"
+                          >
+                            Apply &ldquo;{micReading.recommendedMode}&rdquo; mode
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-2 text-[10px] text-slate-500">
+                        <span>
+                          Auto Gain (AGC):{' '}
+                          <strong className="text-slate-700">
+                            {micReading.appliedSettings.autoGainControl === true
+                              ? 'Active'
+                              : micReading.supportedConstraints.autoGainControl
+                              ? 'Supported'
+                              : 'Browser N/A'}
+                          </strong>
+                        </span>
+                        <span>·</span>
+                        <span>
+                          Noise Suppression:{' '}
+                          <strong className="text-slate-700">
+                            {micReading.appliedSettings.noiseSuppression === true
+                              ? 'Active'
+                              : micReading.supportedConstraints.noiseSuppression
+                              ? 'Supported'
+                              : 'Browser N/A'}
+                          </strong>
+                        </span>
+                        <span>·</span>
+                        <span>
+                          Echo Cancellation:{' '}
+                          <strong className="text-slate-700">
+                            {micReading.appliedSettings.echoCancellation === true
+                              ? 'Active'
+                              : micReading.supportedConstraints.echoCancellation
+                              ? 'Supported'
+                              : 'Browser N/A'}
+                          </strong>
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200/80 text-[11px] text-slate-600">
                   <div>
                     Active TTS:{' '}
@@ -1525,6 +2026,9 @@ export function LiveAssistantPage({
                         — No dedicated female voice was reported by this device; using best
                         available English fallback.
                       </span>
+                    )}
+                    {storageInfoText && (
+                      <span className="text-slate-400 ml-1.5">· {storageInfoText}</span>
                     )}
                   </div>
 
@@ -1560,9 +2064,38 @@ export function LiveAssistantPage({
         )}
 
         {errorMsg && (
-          <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-700 flex items-start gap-2">
-            <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
-            <span>{errorMsg}</span>
+          <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+              <span>{errorMsg}</span>
+            </div>
+            {liveState === 'error' && voiceCaps.speechRecognitionSupported && (
+              <button
+                type="button"
+                onClick={() => void startLiveConversation()}
+                className="min-h-[34px] px-3 py-1.5 bg-rose-700 hover:bg-rose-800 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 self-start sm:self-auto"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Retry Voice Listening
+              </button>
+            )}
+          </div>
+        )}
+
+        {quietSpeechHint && isLiveActive && !errorMsg && (
+          <div className="bg-amber-50 border border-amber-200 rounded-xl p-2.5 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              No voice detected yet—speak clearly closer to the mic, switch to Quiet Speech sensitivity, or type in Text Chat below.
+            </span>
+            {micSensitivity !== 'quiet' && (
+              <button
+                type="button"
+                onClick={() => setMicSensitivity('quiet')}
+                className="px-2.5 py-1 bg-amber-100 hover:bg-amber-200 text-amber-900 font-medium rounded-lg whitespace-nowrap"
+              >
+                Enable Quiet Speech
+              </button>
+            )}
           </div>
         )}
 
