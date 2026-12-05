@@ -1,6 +1,6 @@
 import { STARTER_SALES_LIBRARY } from '../data/salesLibrary.ts';
 import type { MatchResult, SalesLibraryCategory, SalesLibraryEntry } from '../types.ts';
-import { matchCustomerInput } from './matchingEngine.ts';
+import { matchCustomerInput, retrieveRelevantLibraryFacts } from './matchingEngine.ts';
 import { buildCustomerUrduTranslation } from './urduAndSummary.ts';
 
 export type FollowUpTopic =
@@ -191,8 +191,11 @@ function updateMemoryFromTurn(
 
   for (const prod of PRODUCT_DEFINITIONS) {
     if (prod.regex.test(customerText)) {
-      next.product = prod.en;
-      next.productUrdu = prod.ur;
+      const isGenericProd = prod.en === 'sports jerseys' || prod.en === 'custom sportswear';
+      if (!isGenericProd || !prev.product) {
+        next.product = prod.en;
+        next.productUrdu = prod.ur;
+      }
       break;
     }
   }
@@ -476,7 +479,7 @@ function isSimpleGreetingOnly(text: string): boolean {
 }
 
 function isBotIdentityQuestion(text: string): boolean {
-  return /\b(are you (an )?(ai|bot|robot|human|real person)|who am i speaking with|what is your name)\b/i.test(
+  return /\b((are you|am i (talking|speaking) (to|with)) (a |an )?(real )?(ai|bot|robot|human|person)|who am i (speaking|talking) (with|to)|what is your name|are you automated)\b/i.test(
     text
   );
 }
@@ -731,9 +734,46 @@ export function composeContextualSalesReply(
     urduParts.push('پروڈکٹ کے مطابق سیمپل اور تصاویر کا انتظام کیا جا سکتا ہے، جس کی شرائط اونر کنفرم کریں گے۔');
   }
 
+  // Retrieve additional verified library facts if printing/fabric/sizing/startup/private-label was asked
+  const asksTechnicalOrCustom =
+    /\b(sublimat|embroid|screen\s*print|puff\s*print|dtf|dtg|fabric|gsm|cotton|polyester|fleece|size|chart|pantone|label|tag|startup|lead\s*time|turnaround|how\s+long)\b/i.test(
+      clean
+    );
+
+  if (asksTechnicalOrCustom && sentences.length < 2) {
+    const extraFacts = retrieveRelevantLibraryFacts(clean, library, 2);
+    for (const fact of extraFacts) {
+      if (!seenIds.has(fact.entry.id)) seenIds.add(fact.entry.id);
+      const firstSentence = fact.entry.approvedResponseEnglish
+        .replace(/\?[^?]*$/, '.')
+        .split(/(?<=[.!?])\s+/)[0]
+        ?.trim();
+      if (firstSentence && !sentences.some((s) => s.includes(firstSentence.slice(0, 24)))) {
+        sentences.push(firstSentence);
+        urduParts.push(fact.entry.responseUrdu.split('۔')[0]?.trim() + '۔');
+        break;
+      }
+    }
+  }
+
   // If no explicit sentences matched yet, consult library match or ask one clean clarification
   if (sentences.length === 0) {
     if (primaryMatch.matched && primaryMatch.confidence >= 80) {
+      const replyText = primaryMatch.responseEnglish.trim();
+      const alreadyEndsWithQuestion = /\?\s*$/.test(replyText);
+      if (alreadyEndsWithQuestion) {
+        return {
+          responseEnglish: replyText,
+          responseUrdu: primaryMatch.responseUrdu,
+          customerUrduTranslation: buildCustomerUrduTranslation(clean, primaryMatch),
+          matchResult: primaryMatch,
+          matchedEntryIds: Array.from(seenIds),
+          updatedMemory: memory,
+        };
+      }
+      sentences.push(replyText);
+      urduParts.push(primaryMatch.responseUrdu);
+    } else if (primaryMatch.matchTier === 'clarify' && primaryMatch.confidence >= 60) {
       return {
         responseEnglish: primaryMatch.responseEnglish,
         responseUrdu: primaryMatch.responseUrdu,
@@ -742,18 +782,19 @@ export function composeContextualSalesReply(
         matchedEntryIds: Array.from(seenIds),
         updatedMemory: memory,
       };
+    } else {
+      const v = pickNonRepeatingVariant(memory, 'clarify', CLARIFICATION_VARIATIONS);
+      memory.usedVariationIndices = v.updatedIndices;
+      return {
+        responseEnglish: v.text,
+        responseUrdu:
+          'براہِ کرم اپنی مطلوبہ پروڈکٹ، مقدار یا ملک کی مختصر وضاحت بتائیں تاکہ میں درست رہنمائی کر سکوں۔',
+        customerUrduTranslation: buildCustomerUrduTranslation(clean, primaryMatch),
+        matchResult: primaryMatch,
+        matchedEntryIds: Array.from(seenIds),
+        updatedMemory: memory,
+      };
     }
-
-    const v = pickNonRepeatingVariant(memory, 'clarify', CLARIFICATION_VARIATIONS);
-    memory.usedVariationIndices = v.updatedIndices;
-    return {
-      responseEnglish: v.text,
-      responseUrdu: 'براہِ کرم اپنی مطلوبہ پروڈکٹ، مقدار یا ملک کی مختصر وضاحت بتائیں تاکہ میں درست رہنمائی کر سکوں۔',
-      customerUrduTranslation: buildCustomerUrduTranslation(clean, primaryMatch),
-      matchResult: primaryMatch,
-      matchedEntryIds: Array.from(seenIds),
-      updatedMemory: memory,
-    };
   }
 
   // Choose at most ONE helpful follow-up question that has NOT been answered or already asked
@@ -797,10 +838,14 @@ export function composeContextualSalesReply(
     followUpUrdu = 'جب آپ کوٹیشن کے لیے تیار ہوں تو اپنا نام اور ای میل یا واٹس ایپ نمبر شیئر کر دیں۔';
   }
 
-  // Keep spoken reply concise & warm (max ~2-3 sentences + 1 follow-up)
-  const coreEnglish = sentences.slice(0, 2).join(' ');
-  const finalEnglish = followUp ? `${coreEnglish} ${followUp}`.trim() : coreEnglish;
-  const finalUrdu = [...urduParts.slice(0, 2), followUpUrdu].filter(Boolean).join(' ');
+  // Combine all answered facts cleanly (up to 4) and add at most one follow-up if reply isn't already dense
+  const maxFacts = sentences.slice(0, 4);
+  const coreEnglish = maxFacts.join(' ');
+  const includeFollowUp = followUp && maxFacts.length <= 3;
+  const finalEnglish = includeFollowUp ? `${coreEnglish} ${followUp}`.trim() : coreEnglish;
+  const finalUrdu = [...urduParts.slice(0, 4), includeFollowUp ? followUpUrdu : '']
+    .filter(Boolean)
+    .join(' ');
 
   return {
     responseEnglish: finalEnglish,

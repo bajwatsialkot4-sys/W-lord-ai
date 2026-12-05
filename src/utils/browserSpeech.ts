@@ -85,6 +85,151 @@ const MALE_NAME_HINTS =
 const ROBOTIC_VOICE_HINTS =
   /\b(espeak|compact|eloquence|albert|bad news|bahh|bells|boing|bubbles|cellos|deranged|good news|hysterical|organ|trinoids|whisper|zarvox)\b/i;
 
+export interface MicrophoneDiagnosticResult {
+  ok: boolean;
+  status: 'granted' | 'denied' | 'unavailable' | 'busy' | 'insecure_context' | 'error';
+  deviceCount: number;
+  message: string;
+}
+
+export async function checkAndRequestMicrophone(): Promise<MicrophoneDiagnosticResult> {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return {
+      ok: false,
+      status: 'unavailable',
+      deviceCount: 0,
+      message: 'Browser audio APIs are not available in this environment.',
+    };
+  }
+
+  const host = window.location?.hostname || '';
+  const isLocalhost = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+  if (window.isSecureContext === false && !isLocalhost) {
+    return {
+      ok: false,
+      status: 'insecure_context',
+      deviceCount: 0,
+      message: 'Microphone access requires HTTPS. Please open W LORD AI over HTTPS.',
+    };
+  }
+
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+    return {
+      ok: false,
+      status: 'unavailable',
+      deviceCount: 0,
+      message: 'This browser does not allow microphone access via getUserMedia. Please use Text Chat below.',
+    };
+  }
+
+  let audioInputsCount = -1;
+  if (typeof navigator.mediaDevices.enumerateDevices === 'function') {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const audioInputs = devices.filter((d) => d.kind === 'audioinput');
+      audioInputsCount = audioInputs.length;
+      if (audioInputsCount === 0) {
+        return {
+          ok: false,
+          status: 'unavailable',
+          deviceCount: 0,
+          message: 'No microphone was found on this device. Connect a mic or use Text Chat below.',
+        };
+      }
+    } catch {
+      // Proceed to getUserMedia probe if enumerateDevices fails
+    }
+  }
+
+  if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+    try {
+      const perm = await navigator.permissions.query({ name: 'microphone' as PermissionName });
+      if (perm.state === 'denied') {
+        return {
+          ok: false,
+          status: 'denied',
+          deviceCount: Math.max(0, audioInputsCount),
+          message:
+            'Microphone permission is blocked in your browser settings. Allow microphone access and reload, or use Text Chat below.',
+        };
+      }
+    } catch {
+      // Safari/Firefox may reject 'microphone' in Permissions API; getUserMedia handles it below
+    }
+  }
+
+  let stream: MediaStream | null = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+    const tracks = stream.getAudioTracks();
+    if (tracks.length === 0) {
+      return {
+        ok: false,
+        status: 'unavailable',
+        deviceCount: 0,
+        message: 'Microphone stream opened without an active audio input track.',
+      };
+    }
+    return {
+      ok: true,
+      status: 'granted',
+      deviceCount: audioInputsCount > 0 ? audioInputsCount : tracks.length,
+      message: 'Microphone permission granted and audio input verified.',
+    };
+  } catch (err) {
+    const name = err instanceof Error ? err.name : '';
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
+      return {
+        ok: false,
+        status: 'denied',
+        deviceCount: Math.max(0, audioInputsCount),
+        message:
+          'Microphone permission was denied. Allow microphone access in your browser site settings, or continue with Text Chat below.',
+      };
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      return {
+        ok: false,
+        status: 'unavailable',
+        deviceCount: 0,
+        message: 'No working microphone device was detected. You can use Text Chat below.',
+      };
+    }
+    if (name === 'NotReadableError' || name === 'TrackStartError' || name === 'AbortError') {
+      return {
+        ok: false,
+        status: 'busy',
+        deviceCount: Math.max(0, audioInputsCount),
+        message:
+          'Your microphone is currently busy in another app or phone call. Close other audio apps or use Text Chat below.',
+      };
+    }
+    return {
+      ok: false,
+      status: 'error',
+      deviceCount: Math.max(0, audioInputsCount),
+      message: err instanceof Error ? err.message : 'Unable to access the device microphone.',
+    };
+  } finally {
+    // Always release the probe stream immediately so SpeechRecognition has uncontested mic hardware access (crucial on Android Chrome).
+    if (stream) {
+      stream.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // Ignore track stop errors
+        }
+      });
+    }
+  }
+}
+
 export function detectBrowserVoiceCapabilities(): BrowserVoiceCapabilities {
   if (typeof window === 'undefined') {
     return {
@@ -262,6 +407,8 @@ export function splitIntoNaturalSpeechChunks(text: string): string[] {
 
 let activeSpeechSessionId = 0;
 let interChunkTimerId: number | null = null;
+let chunkWatchdogTimerId: number | null = null;
+let cancelYieldTimerId: number | null = null;
 
 function clearInterChunkTimer(): void {
   if (interChunkTimerId !== null && typeof window !== 'undefined') {
@@ -270,9 +417,25 @@ function clearInterChunkTimer(): void {
   }
 }
 
+function clearChunkWatchdog(): void {
+  if (chunkWatchdogTimerId !== null && typeof window !== 'undefined') {
+    window.clearTimeout(chunkWatchdogTimerId);
+    chunkWatchdogTimerId = null;
+  }
+}
+
+function clearCancelYieldTimer(): void {
+  if (cancelYieldTimerId !== null && typeof window !== 'undefined') {
+    window.clearTimeout(cancelYieldTimerId);
+    cancelYieldTimerId = null;
+  }
+}
+
 export function stopBrowserSpeech(): void {
   activeSpeechSessionId += 1;
   clearInterChunkTimer();
+  clearChunkWatchdog();
+  clearCancelYieldTimer();
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try {
       window.speechSynthesis.cancel();
@@ -298,6 +461,9 @@ export function speakNaturalEnglish(text: string, callbacks?: SpeakOptions): boo
   if (chunks.length === 0) return false;
 
   try {
+    const wasBusy = Boolean(
+      window.speechSynthesis.speaking || window.speechSynthesis.pending || window.speechSynthesis.paused
+    );
     // Cancel any previous speech cleanly and assign a new monotonic session token
     stopBrowserSpeech();
     const sessionId = activeSpeechSessionId;
@@ -314,11 +480,22 @@ export function speakNaturalEnglish(text: string, callbacks?: SpeakOptions): boo
     let startedNotified = false;
     let finished = false;
 
+    const finishSession = (isError = false) => {
+      if (sessionId !== activeSpeechSessionId || finished) return;
+      finished = true;
+      clearInterChunkTimer();
+      clearChunkWatchdog();
+      if (isError) {
+        callbacks?.onError?.();
+      } else {
+        callbacks?.onEnd?.();
+      }
+    };
+
     const speakChunkAt = (index: number) => {
       if (sessionId !== activeSpeechSessionId || finished) return;
       if (index >= chunks.length) {
-        finished = true;
-        callbacks?.onEnd?.();
+        finishSession(false);
         return;
       }
 
@@ -335,20 +512,13 @@ export function speakNaturalEnglish(text: string, callbacks?: SpeakOptions): boo
       utterance.pitch = pitch;
       utterance.volume = 1.0;
 
-      utterance.onstart = () => {
-        if (sessionId !== activeSpeechSessionId) return;
-        callbacks?.onChunkStart?.(chunkText);
-        if (!startedNotified) {
-          startedNotified = true;
-          callbacks?.onStart?.();
-        }
-      };
-
-      utterance.onend = () => {
-        if (sessionId !== activeSpeechSessionId || finished) return;
+      let chunkSettled = false;
+      const advanceOrFinish = () => {
+        if (chunkSettled || sessionId !== activeSpeechSessionId || finished) return;
+        chunkSettled = true;
+        clearChunkWatchdog();
         if (index + 1 >= chunks.length) {
-          finished = true;
-          callbacks?.onEnd?.();
+          finishSession(false);
         } else {
           // Subtle, natural conversational pause between sentences (110ms)
           clearInterChunkTimer();
@@ -359,16 +529,59 @@ export function speakNaturalEnglish(text: string, callbacks?: SpeakOptions): boo
         }
       };
 
-      utterance.onerror = () => {
+      const words = chunkText.split(/\s+/).filter(Boolean).length;
+      const watchdogMs = Math.max(5500, Math.round((words * 750) / Math.max(0.6, rate)) + 2500);
+      clearChunkWatchdog();
+      chunkWatchdogTimerId = window.setTimeout(() => {
+        chunkWatchdogTimerId = null;
+        if (sessionId !== activeSpeechSessionId || finished || chunkSettled) return;
+        advanceOrFinish();
+      }, watchdogMs);
+
+      utterance.onstart = () => {
         if (sessionId !== activeSpeechSessionId || finished) return;
-        finished = true;
-        callbacks?.onError?.();
+        callbacks?.onChunkStart?.(chunkText);
+        if (!startedNotified) {
+          startedNotified = true;
+          callbacks?.onStart?.();
+        }
       };
 
+      utterance.onend = () => {
+        advanceOrFinish();
+      };
+
+      utterance.onerror = (event) => {
+        clearChunkWatchdog();
+        if (sessionId !== activeSpeechSessionId || finished) return;
+        const errCode = (event as unknown as { error?: string })?.error;
+        if (errCode === 'interrupted' || errCode === 'canceled') {
+          finishSession(false);
+          return;
+        }
+        chunkSettled = true;
+        finishSession(true);
+      };
+
+      if (window.speechSynthesis.paused) {
+        try {
+          window.speechSynthesis.resume();
+        } catch {
+          // Ignore resume errors
+        }
+      }
       window.speechSynthesis.speak(utterance);
     };
 
-    speakChunkAt(0);
+    if (wasBusy) {
+      // Chromium drops synchronous speak() immediately following cancel(); brief 45ms yield fixes it
+      cancelYieldTimerId = window.setTimeout(() => {
+        cancelYieldTimerId = null;
+        speakChunkAt(0);
+      }, 45);
+    } else {
+      speakChunkAt(0);
+    }
     return true;
   } catch {
     return false;

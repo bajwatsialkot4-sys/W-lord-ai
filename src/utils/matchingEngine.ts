@@ -625,7 +625,18 @@ export function normalizeEnglishText(input: string): string {
     [/\bgimme\b/g, 'give me'],
     [/\blemme\b/g, 'let me'],
     [/\bkinda\b/g, 'kind of'],
-    [/\bt[-\s]?shirts?\b|\btees?\b/g, 'tshirt'],
+    [/\bpay\s*near\b|\bpay\s*on\s*ear\b|\bpioneer\b/g, 'payoneer'],
+    [/\bwho\s*dies\b|\bwho\s*dyes\b/g, 'hoodies'],
+    [/\btea\s*shirts?\b|\bt[-\s]?shirts?\b|\btees?\b/g, 'tshirt'],
+    [/\btrack\s*suits?\b|\bsweat\s*suits?\b/g, 'tracksuit'],
+    [/\bsweat\s*shirts?\b/g, 'sweatshirt'],
+    [/\bsweat\s*pants?\b/g, 'sweatpant'],
+    [/\bsial\s*coat\b|\bsee\s*all\s*coat\b|\bseal\s*coat\b/g, 'sialkot'],
+    [/\bsal\s*man\b/g, 'salman'],
+    [/\bars\s*lan\b/g, 'arslan'],
+    [/\bd\s+t\s+f\b/g, 'dtf'],
+    [/\bd\s+t\s+g\b/g, 'dtg'],
+    [/\bm\s+o\s+q\b/g, 'minimum order quantity moq'],
     [/\bu\.?s\.?a\.?\b|\bunited states\b|\bamerica\b|\bthe states\b|\bus\b/g, 'usa'],
     [/\bu\.?k\.?\b|\bunited kingdom\b|\bengland\b|\bbritain\b/g, 'uk'],
     [/\bcali\b/g, 'california'],
@@ -1513,4 +1524,90 @@ export function matchCustomerInput(
     responseUrdu: FALLBACK_RESPONSE_URDU,
     customerUrduTranslation: `گاہک کا پیغام ("${cleanRaw}") — درست اور تصدیق شدہ جواب کے لیے ٹیم سے تصدیق کی سفارش کی گئی۔`,
   };
+}
+
+export function retrieveRelevantLibraryFacts(
+  customerInput: string,
+  library: SalesLibraryEntry[] = STARTER_SALES_LIBRARY,
+  limit = 3
+): Array<{ entry: SalesLibraryEntry; confidence: number }> {
+  const cleanRaw = customerInput.trim();
+  if (!cleanRaw || UNVERIFIED_FORCE_FALLBACK_PATTERNS.some((re) => re.test(cleanRaw))) {
+    return [];
+  }
+
+  const subClauses = cleanRaw
+    .split(/(?:[?;!]+|\s*,\s*(?:and\s+|also\s+)?|\s+\band\s+(?:also\s+)?|\s+\balso\s+|\s+\bplus\s+)/i)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 4);
+  const segments = subClauses.length > 1 ? [cleanRaw, ...subClauses] : [cleanRaw];
+
+  const searchIndex = getIndexedLibrary(library);
+  const bestByEntryId = new Map<string, { entry: SalesLibraryEntry; confidence: number }>();
+
+  for (const seg of segments) {
+    const userNorm = normalizeEnglishText(seg);
+    if (!userNorm) continue;
+    const userContent = getContentTokens(userNorm);
+    const userTokensA = userContent.length > 0 ? userContent : userNorm.split(' ');
+    const userWordBigrams = wordBigrams(userNorm.split(' '));
+    const userConcepts = getConcepts(userContent);
+    const userConceptsArr = Array.from(userConcepts);
+    const userGrams = charBigrams(userNorm);
+    const { intents: userIntents, products: userProducts } = detectIntentsAndProducts(seg, userNorm);
+
+    const candidateHits = new Map<number, number>();
+    for (const t of userTokensA) {
+      const list = searchIndex.tokenToEntries.get(t);
+      if (list) for (const idx of list) candidateHits.set(idx, (candidateHits.get(idx) || 0) + 4);
+    }
+    for (const c of userConceptsArr) {
+      const list = searchIndex.conceptToEntries.get(c);
+      if (list) for (const idx of list) candidateHits.set(idx, (candidateHits.get(idx) || 0) + 3);
+    }
+    for (const intent of userIntents) {
+      if (intent === 'greeting') continue;
+      const list = searchIndex.intentToEntries.get(intent);
+      if (list) for (const idx of list) candidateHits.set(idx, (candidateHits.get(idx) || 0) + 5);
+    }
+
+    const candidates = Array.from(candidateHits.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 60)
+      .map(([idx]) => searchIndex.entries[idx]);
+
+    for (const item of candidates) {
+      const res = scoreEntry(
+        seg,
+        userNorm,
+        userContent,
+        userTokensA,
+        userWordBigrams,
+        userConcepts,
+        userConceptsArr,
+        userGrams,
+        userIntents,
+        userProducts,
+        item
+      );
+      const pct = Math.round(res.score * 100);
+      if (pct >= 68 && res.intentCompatible) {
+        const prev = bestByEntryId.get(item.entry.id);
+        if (!prev || pct > prev.confidence) {
+          bestByEntryId.set(item.entry.id, { entry: item.entry, confidence: pct });
+        }
+      }
+    }
+  }
+
+  const scored = Array.from(bestByEntryId.values()).sort((a, b) => b.confidence - a.confidence);
+  const diverse: Array<{ entry: SalesLibraryEntry; confidence: number }> = [];
+  const seenCategories = new Set<string>();
+  for (const item of scored) {
+    if (seenCategories.has(item.entry.category)) continue;
+    seenCategories.add(item.entry.category);
+    diverse.push(item);
+    if (diverse.length >= limit) break;
+  }
+  return diverse;
 }

@@ -15,6 +15,7 @@ export interface OfflineConversationRecord {
   durationSeconds: number;
   messageCount: number;
   summary?: Partial<ConversationSummaryData>;
+  remoteCreated?: boolean;
   synced: boolean;
   updatedAtMs: number;
 }
@@ -32,6 +33,7 @@ export interface OfflineLibraryCacheStats {
   cached: boolean;
   entryCount: number;
   phraseCount: number;
+  sizeBytes: number;
   cachedAtMs: number | null;
   storageMode: 'indexeddb' | 'memory';
 }
@@ -39,10 +41,12 @@ export interface OfflineLibraryCacheStats {
 // In-memory mirror so unit tests, SSR, or restricted browsers still get zero-duplicate queuing
 const memoryConversations = new Map<string, OfflineConversationRecord>();
 const memoryMessages = new Map<string, OfflineMessageRecord>();
+let memoryCachedLibrary: SalesLibraryEntry[] | null = null;
 let memoryLibraryStats: OfflineLibraryCacheStats = {
   cached: false,
   entryCount: 0,
   phraseCount: 0,
+  sizeBytes: 0,
   cachedAtMs: null,
   storageMode: 'memory',
 };
@@ -89,13 +93,16 @@ export async function cacheSalesLibraryOffline(
   entries: SalesLibraryEntry[]
 ): Promise<OfflineLibraryCacheStats> {
   const phraseCount = entries.reduce((sum, e) => sum + 1 + e.alternatives.length, 0);
+  const sizeBytes = JSON.stringify(entries).length;
   const now = Date.now();
+  memoryCachedLibrary = entries;
   const db = await openOfflineDb();
   if (!db) {
     memoryLibraryStats = {
       cached: true,
       entryCount: entries.length,
       phraseCount,
+      sizeBytes,
       cachedAtMs: now,
       storageMode: 'memory',
     };
@@ -106,19 +113,21 @@ export async function cacheSalesLibraryOffline(
     const tx = db.transaction(STORE_LIBRARY, 'readwrite');
     const store = tx.objectStore(STORE_LIBRARY);
     const existingMeta = (await txRequest(store.get('meta'))) as
-      | { entryCount?: number; phraseCount?: number; cachedAtMs?: number }
+      | { entryCount?: number; phraseCount?: number; sizeBytes?: number; cachedAtMs?: number }
       | undefined;
 
     if (
       existingMeta &&
       existingMeta.entryCount === entries.length &&
-      existingMeta.phraseCount === phraseCount
+      existingMeta.phraseCount === phraseCount &&
+      existingMeta.sizeBytes === sizeBytes
     ) {
       db.close();
       return {
         cached: true,
         entryCount: entries.length,
         phraseCount,
+        sizeBytes,
         cachedAtMs: existingMeta.cachedAtMs || now,
         storageMode: 'indexeddb',
       };
@@ -129,6 +138,7 @@ export async function cacheSalesLibraryOffline(
         id: 'meta',
         entryCount: entries.length,
         phraseCount,
+        sizeBytes,
         cachedAtMs: now,
       })
     );
@@ -144,6 +154,7 @@ export async function cacheSalesLibraryOffline(
       cached: true,
       entryCount: entries.length,
       phraseCount,
+      sizeBytes,
       cachedAtMs: now,
       storageMode: 'indexeddb',
     };
@@ -153,9 +164,30 @@ export async function cacheSalesLibraryOffline(
       cached: true,
       entryCount: entries.length,
       phraseCount,
+      sizeBytes,
       cachedAtMs: now,
       storageMode: 'memory',
     };
+  }
+}
+
+export async function loadCachedSalesLibraryOffline(): Promise<SalesLibraryEntry[] | null> {
+  const db = await openOfflineDb();
+  if (!db) return memoryCachedLibrary;
+  try {
+    const tx = db.transaction(STORE_LIBRARY, 'readonly');
+    const record = (await txRequest(tx.objectStore(STORE_LIBRARY).get('entries_v1'))) as
+      | { entries?: SalesLibraryEntry[] }
+      | undefined;
+    db.close();
+    if (record && Array.isArray(record.entries) && record.entries.length > 0) {
+      memoryCachedLibrary = record.entries;
+      return record.entries;
+    }
+    return memoryCachedLibrary;
+  } catch {
+    db.close();
+    return memoryCachedLibrary;
   }
 }
 
@@ -165,7 +197,7 @@ export async function getOfflineLibraryStats(): Promise<OfflineLibraryCacheStats
   try {
     const tx = db.transaction(STORE_LIBRARY, 'readonly');
     const meta = (await txRequest(tx.objectStore(STORE_LIBRARY).get('meta'))) as
-      | { entryCount?: number; phraseCount?: number; cachedAtMs?: number }
+      | { entryCount?: number; phraseCount?: number; sizeBytes?: number; cachedAtMs?: number }
       | undefined;
     db.close();
     if (!meta) {
@@ -173,6 +205,7 @@ export async function getOfflineLibraryStats(): Promise<OfflineLibraryCacheStats
         cached: false,
         entryCount: 0,
         phraseCount: 0,
+        sizeBytes: 0,
         cachedAtMs: null,
         storageMode: 'indexeddb',
       };
@@ -181,6 +214,7 @@ export async function getOfflineLibraryStats(): Promise<OfflineLibraryCacheStats
       cached: true,
       entryCount: meta.entryCount || 0,
       phraseCount: meta.phraseCount || 0,
+      sizeBytes: meta.sizeBytes || 0,
       cachedAtMs: meta.cachedAtMs || null,
       storageMode: 'indexeddb',
     };
@@ -193,12 +227,25 @@ export async function getOfflineLibraryStats(): Promise<OfflineLibraryCacheStats
 export async function upsertLocalConversation(
   record: OfflineConversationRecord
 ): Promise<void> {
-  memoryConversations.set(record.id, record);
+  const prevMem = memoryConversations.get(record.id);
+  let mergedRecord: OfflineConversationRecord = {
+    ...record,
+    remoteCreated: Boolean(record.remoteCreated || prevMem?.remoteCreated),
+  };
+  memoryConversations.set(record.id, mergedRecord);
   const db = await openOfflineDb();
   if (!db) return;
   try {
     const tx = db.transaction(STORE_CONVERSATIONS, 'readwrite');
-    await txRequest(tx.objectStore(STORE_CONVERSATIONS).put(record));
+    const store = tx.objectStore(STORE_CONVERSATIONS);
+    const existing = (await txRequest(store.get(record.id))) as
+      | OfflineConversationRecord
+      | undefined;
+    if (existing?.remoteCreated && !mergedRecord.remoteCreated) {
+      mergedRecord = { ...mergedRecord, remoteCreated: true };
+      memoryConversations.set(record.id, mergedRecord);
+    }
+    await txRequest(store.put(mergedRecord));
   } catch {
     // Keep in memory fallback
   } finally {
@@ -279,10 +326,10 @@ export async function getPendingSyncSnapshot(): Promise<{
   }
 }
 
-export async function markConversationSynced(conversationId: string): Promise<void> {
+export async function markConversationRemoteCreated(conversationId: string): Promise<void> {
   const mem = memoryConversations.get(conversationId);
   if (mem) {
-    memoryConversations.set(conversationId, { ...mem, synced: true });
+    memoryConversations.set(conversationId, { ...mem, remoteCreated: true });
   }
   const db = await openOfflineDb();
   if (!db) return;
@@ -293,7 +340,54 @@ export async function markConversationSynced(conversationId: string): Promise<vo
       | OfflineConversationRecord
       | undefined;
     if (existing) {
-      await txRequest(store.put({ ...existing, synced: true }));
+      await txRequest(store.put({ ...existing, remoteCreated: true }));
+    }
+  } catch {
+    // Ignore
+  } finally {
+    db.close();
+  }
+}
+
+export async function isConversationRemoteCreated(conversationId: string): Promise<boolean> {
+  const mem = memoryConversations.get(conversationId);
+  if (mem?.remoteCreated) return true;
+  const db = await openOfflineDb();
+  if (!db) return false;
+  try {
+    const tx = db.transaction(STORE_CONVERSATIONS, 'readonly');
+    const existing = (await txRequest(tx.objectStore(STORE_CONVERSATIONS).get(conversationId))) as
+      | OfflineConversationRecord
+      | undefined;
+    if (existing?.remoteCreated) {
+      if (mem) {
+        memoryConversations.set(conversationId, { ...mem, remoteCreated: true });
+      }
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    db.close();
+  }
+}
+
+export async function markConversationSynced(conversationId: string): Promise<void> {
+  const mem = memoryConversations.get(conversationId);
+  if (mem) {
+    memoryConversations.set(conversationId, { ...mem, remoteCreated: true, synced: true });
+  }
+  const db = await openOfflineDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction(STORE_CONVERSATIONS, 'readwrite');
+    const store = tx.objectStore(STORE_CONVERSATIONS);
+    const existing = (await txRequest(store.get(conversationId))) as
+      | OfflineConversationRecord
+      | undefined;
+    if (existing) {
+      await txRequest(store.put({ ...existing, remoteCreated: true, synced: true }));
     }
   } catch {
     // Ignore

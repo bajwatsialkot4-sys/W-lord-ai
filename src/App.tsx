@@ -10,6 +10,7 @@ import { auth, testFirestoreConnection } from './firebase';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LiveAssistantPage } from './components/LiveAssistantPage';
 import { AdminHistoryPage } from './components/AdminHistoryPage';
+import { PWAInstallButton } from './components/PWAInstallButton';
 
 type MainPage = 'live' | 'admin';
 
@@ -82,7 +83,8 @@ export default function App() {
               </button>
             </nav>
 
-            <div className="flex items-center shrink-0">
+            <div className="flex items-center gap-2 shrink-0">
+              <PWAInstallButton />
               <button
                 type="button"
                 onClick={() => setPage(page === 'live' ? 'admin' : 'live')}

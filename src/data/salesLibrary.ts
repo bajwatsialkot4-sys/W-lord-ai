@@ -1,4 +1,5 @@
 import type { LibraryArchitectureMeta, SalesLibraryEntry } from '../types.ts';
+import { REGIONAL_EXPANSION_ENTRIES } from './regionalExpansion.ts';
 
 export const FALLBACK_RESPONSE_ENGLISH =
   'Thank you for sharing that with us. I have noted your exact question for our owner and production team at W Lord Market (Sialkot) so we can confirm the verified details and get back to you accurately. Could you also share your product type, approximate quantity, or destination country?';
@@ -689,6 +690,7 @@ export const STARTER_SALES_LIBRARY: SalesLibraryEntry[] = [
       'جی ضرور۔ براہِ کرم اپنا نام، ای میل یا واٹس ایپ نمبر اور اپنی ضرورت کی مختصر تفصیل بتا دیں تاکہ میں آپ کی درخواست براہِ راست اونر اور سیلز ٹیم تک پہنچا دوں۔',
     customerInputUrduHint: 'گاہک براہِ راست اونر یا سیلز مینیجر سے بات کرنا چاہتا ہے۔',
   },
+  ...REGIONAL_EXPANSION_ENTRIES,
 ];
 
 export function getLibraryArchitectureMeta(): LibraryArchitectureMeta {

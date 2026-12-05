@@ -4,6 +4,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocFromServer,
   getDocs,
   getFirestore,
@@ -135,30 +136,36 @@ export async function createFirestoreConversation(params: {
   channel: 'live_voice' | 'text_chat';
 }): Promise<void> {
   const path = `conversations/${params.conversationId}`;
+  const convRef = doc(db, 'conversations', params.conversationId);
   try {
     await withTimeout(
-      setDoc(
-        doc(db, 'conversations', params.conversationId),
-        {
-          ownerUid: clampStr(params.ownerUid, 128),
-          status: 'live',
-          channel: params.channel,
-          startedAt: serverTimestamp(),
-          durationSeconds: 0,
-          customerName: '',
-          customerContact: '',
-          destinationCountry: '',
-          productDiscussed: '',
-          customerRequirements: '',
-          orderDiscussionSummary: '',
-          messageCount: 0,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      )
+      setDoc(convRef, {
+        ownerUid: clampStr(params.ownerUid, 128),
+        status: 'live',
+        channel: params.channel,
+        startedAt: serverTimestamp(),
+        durationSeconds: 0,
+        customerName: '',
+        customerContact: '',
+        destinationCountry: '',
+        productDiscussed: '',
+        customerRequirements: '',
+        orderDiscussionSummary: '',
+        messageCount: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
     );
   } catch (error) {
+    // If the document was already created in a prior flush, allow callers to proceed to update
+    try {
+      const existingSnap = await withTimeout(getDoc(convRef), 4000);
+      if (existingSnap.exists()) {
+        return;
+      }
+    } catch {
+      // Fall through to structured error reporting
+    }
     handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
@@ -170,24 +177,30 @@ export async function appendFirestoreMessage(params: {
 }): Promise<void> {
   const { conversationId, ownerUid, message } = params;
   const msgPath = `conversations/${conversationId}/messages/${message.id}`;
+  const msgRef = doc(db, 'conversations', conversationId, 'messages', message.id);
   try {
     await withTimeout(
-      setDoc(
-        doc(db, 'conversations', conversationId, 'messages', message.id),
-        {
-          conversationId: clampStr(conversationId, 128),
-          ownerUid: clampStr(ownerUid, 128),
-          orderIndex: Math.max(0, Math.min(5000, message.orderIndex)),
-          speaker: message.speaker,
-          englishText: clampStr(message.englishText, 8000) || '(empty)',
-          urduText: clampStr(message.urduText, 8000),
-          sourceMode: message.sourceMode,
-          timestamp: serverTimestamp(),
-        },
-        { merge: true }
-      )
+      setDoc(msgRef, {
+        conversationId: clampStr(conversationId, 128),
+        ownerUid: clampStr(ownerUid, 128),
+        orderIndex: Math.max(0, Math.min(5000, message.orderIndex)),
+        speaker: message.speaker,
+        englishText: clampStr(message.englishText, 8000) || '(empty)',
+        urduText: clampStr(message.urduText, 8000),
+        sourceMode: message.sourceMode,
+        timestamp: serverTimestamp(),
+      })
     );
   } catch (error) {
+    // Messages are immutable (allow update: if false); if already saved, treat idempotently
+    try {
+      const existingMsg = await withTimeout(getDoc(msgRef), 4000);
+      if (existingMsg.exists()) {
+        return;
+      }
+    } catch {
+      // Fall through to structured error reporting
+    }
     handleFirestoreError(error, OperationType.CREATE, msgPath);
   }
 }
