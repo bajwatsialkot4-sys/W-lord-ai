@@ -13,7 +13,13 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
-import type { ConversationSummaryData, LiveMessage } from './types';
+import type {
+  ConversationSummaryData,
+  LiveMessage,
+  PersonalEngineMode,
+  PersonalLanguageMode,
+  PersonalMessage,
+} from './types';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -460,6 +466,237 @@ export async function deleteFirestoreConversation(conversationId: string): Promi
     });
     await batch.commit();
     await deleteDoc(doc(db, 'conversations', conversationId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, convPath);
+  }
+}
+
+function buildPersonalConversationPayload(params: {
+  ownerUid: string;
+  title: string;
+  languageMode?: PersonalLanguageMode;
+  lastEngineUsed?: PersonalEngineMode;
+  messageCount?: number;
+}): Record<string, unknown> {
+  return {
+    ownerUid: clampStr(params.ownerUid, 128),
+    title: clampStr(params.title, 200) || 'Personal Chat',
+    languageMode: params.languageMode || 'auto',
+    lastEngineUsed: params.lastEngineUsed || 'local_bilingual',
+    messageCount: Math.max(0, Math.min(5000, params.messageCount ?? 0)),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+}
+
+function buildPersonalMessagePayload(params: {
+  conversationId: string;
+  ownerUid: string;
+  message: PersonalMessage;
+}): Record<string, unknown> {
+  const { conversationId, ownerUid, message } = params;
+  return {
+    conversationId: clampStr(conversationId, 128),
+    ownerUid: clampStr(ownerUid, 128),
+    orderIndex: Math.max(0, Math.min(5000, message.orderIndex)),
+    role: message.role,
+    text: clampStr(message.text, 16000) || '(empty)',
+    sourceMode: message.sourceMode,
+    engineMode: message.engineMode,
+    timestamp: serverTimestamp(),
+  };
+}
+
+export async function createPersonalFirestoreConversation(params: {
+  conversationId: string;
+  ownerUid: string;
+  title: string;
+  languageMode?: PersonalLanguageMode;
+  lastEngineUsed?: PersonalEngineMode;
+}): Promise<void> {
+  const path = `personalConversations/${params.conversationId}`;
+  const convRef = doc(db, 'personalConversations', params.conversationId);
+  try {
+    await withTimeout(setDoc(convRef, buildPersonalConversationPayload(params)));
+  } catch (error) {
+    try {
+      const existingSnap = await withTimeout(getDocFromServer(convRef), 6000);
+      if (existingSnap.exists()) return;
+    } catch {
+      // Fall through
+    }
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function syncPersonalConversationBatchToFirestore(params: {
+  conversationId: string;
+  ownerUid: string;
+  title: string;
+  languageMode: PersonalLanguageMode;
+  lastEngineUsed: PersonalEngineMode;
+  messageCount: number;
+  messages: PersonalMessage[];
+}): Promise<{ createdAtomically: boolean; syncedMessageIds: string[] }> {
+  const { conversationId, ownerUid, messages } = params;
+  const convPath = `personalConversations/${conversationId}`;
+  const convRef = doc(db, 'personalConversations', conversationId);
+  const firstChunk = messages.slice(0, 400);
+  const syncedMessageIds: string[] = [];
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(
+      convRef,
+      buildPersonalConversationPayload({
+        ownerUid,
+        title: params.title,
+        languageMode: params.languageMode,
+        lastEngineUsed: params.lastEngineUsed,
+        messageCount: params.messageCount,
+      })
+    );
+    for (const msg of firstChunk) {
+      const msgRef = doc(db, 'personalConversations', conversationId, 'messages', msg.id);
+      batch.set(msgRef, buildPersonalMessagePayload({ conversationId, ownerUid, message: msg }));
+    }
+    await withTimeout(batch.commit());
+    for (const msg of firstChunk) syncedMessageIds.push(msg.id);
+
+    for (let i = 400; i < messages.length; i += 400) {
+      const chunk = messages.slice(i, i + 400);
+      const nextBatch = writeBatch(db);
+      for (const msg of chunk) {
+        const msgRef = doc(db, 'personalConversations', conversationId, 'messages', msg.id);
+        nextBatch.set(msgRef, buildPersonalMessagePayload({ conversationId, ownerUid, message: msg }));
+      }
+      await withTimeout(nextBatch.commit());
+      for (const msg of chunk) syncedMessageIds.push(msg.id);
+    }
+
+    return { createdAtomically: true, syncedMessageIds };
+  } catch (error) {
+    try {
+      const serverConv = await withTimeout(getDocFromServer(convRef), 6000);
+      if (serverConv.exists()) {
+        return { createdAtomically: false, syncedMessageIds: [] };
+      }
+    } catch {
+      // Fall through
+    }
+    handleFirestoreError(error, OperationType.WRITE, convPath);
+  }
+}
+
+export async function appendPersonalFirestoreMessage(params: {
+  conversationId: string;
+  ownerUid: string;
+  message: PersonalMessage;
+  title?: string;
+}): Promise<void> {
+  const { conversationId, ownerUid, message, title } = params;
+  const msgPath = `personalConversations/${conversationId}/messages/${message.id}`;
+  const convRef = doc(db, 'personalConversations', conversationId);
+  const msgRef = doc(db, 'personalConversations', conversationId, 'messages', message.id);
+  const payload = buildPersonalMessagePayload({ conversationId, ownerUid, message });
+
+  try {
+    await withTimeout(setDoc(msgRef, payload));
+  } catch (error) {
+    try {
+      const existingMsg = await withTimeout(getDocFromServer(msgRef), 6000);
+      if (existingMsg.exists()) return;
+    } catch {
+      // Fall through
+    }
+    if (isPermissionOrNotFoundError(error)) {
+      try {
+        const parentSnap = await withTimeout(getDocFromServer(convRef), 6000);
+        if (!parentSnap.exists()) {
+          const batch = writeBatch(db);
+          batch.set(
+            convRef,
+            buildPersonalConversationPayload({
+              ownerUid,
+              title: title || message.text.slice(0, 60),
+              lastEngineUsed: message.engineMode,
+            })
+          );
+          batch.set(msgRef, payload);
+          await withTimeout(batch.commit());
+          return;
+        }
+      } catch (recoveryError) {
+        handleFirestoreError(recoveryError, OperationType.CREATE, msgPath);
+      }
+    }
+    handleFirestoreError(error, OperationType.CREATE, msgPath);
+  }
+}
+
+export async function updatePersonalFirestoreConversation(params: {
+  conversationId: string;
+  title?: string;
+  languageMode?: PersonalLanguageMode;
+  lastEngineUsed?: PersonalEngineMode;
+  messageCount?: number;
+  fallbackOwnerUid?: string;
+}): Promise<void> {
+  const { conversationId, title, languageMode, lastEngineUsed, messageCount, fallbackOwnerUid } =
+    params;
+  const path = `personalConversations/${conversationId}`;
+  const convRef = doc(db, 'personalConversations', conversationId);
+  const payload: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (title !== undefined) payload.title = clampStr(title, 200) || 'Personal Chat';
+  if (languageMode !== undefined) payload.languageMode = languageMode;
+  if (lastEngineUsed !== undefined) payload.lastEngineUsed = lastEngineUsed;
+  if (typeof messageCount === 'number') {
+    payload.messageCount = Math.max(0, Math.min(5000, messageCount));
+  }
+
+  try {
+    await withTimeout(updateDoc(convRef, payload));
+  } catch (error) {
+    if (isPermissionOrNotFoundError(error)) {
+      try {
+        const serverConv = await withTimeout(getDocFromServer(convRef), 6000);
+        if (!serverConv.exists() && fallbackOwnerUid) {
+          await withTimeout(
+            setDoc(
+              convRef,
+              buildPersonalConversationPayload({
+                ownerUid: fallbackOwnerUid,
+                title: title || 'Personal Chat',
+                languageMode,
+                lastEngineUsed,
+                messageCount,
+              })
+            )
+          );
+          return;
+        }
+      } catch {
+        // Fall through
+      }
+    }
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deletePersonalFirestoreConversation(conversationId: string): Promise<void> {
+  const convPath = `personalConversations/${conversationId}`;
+  try {
+    const msgsSnap = await getDocs(
+      collection(db, 'personalConversations', conversationId, 'messages')
+    );
+    const batch = writeBatch(db);
+    msgsSnap.docs.forEach((d) => {
+      batch.delete(d.ref);
+    });
+    await batch.commit();
+    await deleteDoc(doc(db, 'personalConversations', conversationId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, convPath);
   }

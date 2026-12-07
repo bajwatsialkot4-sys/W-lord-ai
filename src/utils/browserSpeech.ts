@@ -765,6 +765,24 @@ export function stopBrowserSpeech(): void {
   }
 }
 
+export function selectNaturalVoiceForText(
+  text: string,
+  voices: SpeechSynthesisVoice[],
+  options?: { preferredVoiceURI?: string | null; preferLocal?: boolean }
+): { voice: SpeechSynthesisVoice | null; lang: string } {
+  const hasArabicUrduScript = /[\u0600-\u06FF]/.test(text);
+  if (hasArabicUrduScript) {
+    const urduVoices = (voices || []).filter((v) => /^ur([-_]|$)/i.test(v.lang));
+    if (urduVoices.length > 0) {
+      const localUrdu = urduVoices.find((v) => v.localService);
+      const chosen = (options?.preferLocal && localUrdu) ? localUrdu : urduVoices[0];
+      return { voice: chosen, lang: chosen.lang || 'ur-PK' };
+    }
+  }
+  const enVoice = selectNaturalFemaleEnglishVoice(voices, options);
+  return { voice: enVoice, lang: enVoice?.lang || 'en-US' };
+}
+
 export function speakNaturalEnglish(text: string, callbacks?: SpeakOptions): boolean {
   if (
     typeof window === 'undefined' ||
@@ -789,10 +807,11 @@ export function speakNaturalEnglish(text: string, callbacks?: SpeakOptions): boo
     const sessionId = activeSpeechSessionId;
 
     const voices = window.speechSynthesis.getVoices();
-    const chosenVoice = selectNaturalFemaleEnglishVoice(voices, {
+    const selection = selectNaturalVoiceForText(clean, voices, {
       preferredVoiceURI: callbacks?.voiceURI,
       preferLocal: callbacks?.preferLocal,
     });
+    const chosenVoice = selection.voice;
 
     const rate = typeof callbacks?.rate === 'number' ? callbacks.rate : 0.97;
     const pitch = typeof callbacks?.pitch === 'number' ? callbacks.pitch : 1.03;
@@ -823,9 +842,9 @@ export function speakNaturalEnglish(text: string, callbacks?: SpeakOptions): boo
       const utterance = new SpeechSynthesisUtterance(chunkText);
       if (chosenVoice) {
         utterance.voice = chosenVoice;
-        utterance.lang = chosenVoice.lang;
+        utterance.lang = chosenVoice.lang || selection.lang;
       } else {
-        utterance.lang = 'en-US';
+        utterance.lang = selection.lang;
       }
 
       utterance.rate = rate;
@@ -840,12 +859,12 @@ export function speakNaturalEnglish(text: string, callbacks?: SpeakOptions): boo
         if (index + 1 >= chunks.length) {
           finishSession(false);
         } else {
-          // Subtle, natural conversational pause between sentences (110ms)
+          // Smooth conversational transition between clauses (38ms avoids choppy silence gaps)
           clearInterChunkTimer();
           interChunkTimerId = window.setTimeout(() => {
             interChunkTimerId = null;
             speakChunkAt(index + 1);
-          }, 110);
+          }, 38);
         }
       };
 
@@ -894,11 +913,11 @@ export function speakNaturalEnglish(text: string, callbacks?: SpeakOptions): boo
     };
 
     if (wasBusy) {
-      // Chromium drops synchronous speak() immediately following cancel(); brief 45ms yield fixes it
+      // Chromium drops synchronous speak() immediately following cancel(); brief 35ms yield fixes it
       cancelYieldTimerId = window.setTimeout(() => {
         cancelYieldTimerId = null;
         speakChunkAt(0);
-      }, 45);
+      }, 35);
     } else {
       speakChunkAt(0);
     }
@@ -955,15 +974,22 @@ export function pickBestSpeechAlternative(result: {
   return { transcript: bestText, confidence: bestConf };
 }
 
+const PROTECTED_SHORT_CUSTOMER_TURNS =
+  /^(?:wait|hold on|stop|no|nope|yes|yeah|yep|okay|ok|canada|uk|usa|america|england|australia|germany|actually|repeat|sorry|pardon)$/i;
+
 /**
  * Checks whether recognized microphone text is likely speakerphone bleed of the AI's own voice
- * rather than genuine customer speech, preventing false self-interruptions.
+ * rather than genuine customer speech, preventing false self-interruptions and phantom turns.
  */
 export function isLikelyAiEchoTranscript(
   transcript: string,
   aiCurrentlySpokenText: string
 ): boolean {
-  const cleanHeard = transcript.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const cleanHeard = transcript
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
   const cleanAi = aiCurrentlySpokenText
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
@@ -971,6 +997,13 @@ export function isLikelyAiEchoTranscript(
     .trim();
 
   if (!cleanHeard || !cleanAi) return false;
+  if (cleanHeard === cleanAi) return true;
+
+  // Never swallow genuine single-word customer barge-in/confirmations unless AI didn't include anything else and spoke that phrase verbatim
+  if (PROTECTED_SHORT_CUSTOMER_TURNS.test(cleanHeard) && !cleanAi.includes(cleanHeard)) {
+    return false;
+  }
+
   if (cleanAi.includes(cleanHeard) && cleanHeard.length >= 4) return true;
 
   const heardWords = cleanHeard.split(' ').filter((w) => w.length >= 3);
@@ -980,11 +1013,11 @@ export function isLikelyAiEchoTranscript(
   for (const w of heardWords) {
     if (aiWordSet.has(w)) overlap += 1;
   }
-  return overlap / heardWords.length >= 0.75;
+  return overlap / heardWords.length >= 0.72;
 }
 
 /**
- * Strips trailing words from the AI's currently spoken utterance if microphone speakerphone
+ * Strips trailing words from the AI's currently/recently spoken utterance if microphone speakerphone
  * bleed caused them to prepend onto the start of a customer interruption.
  */
 export function stripLeadingAiEcho(transcript: string, aiSpokenText: string): string {
@@ -998,10 +1031,10 @@ export function stripLeadingAiEcho(transcript: string, aiSpokenText: string): st
 
   const heardTokens = cleanHeard.split(/\s+/);
   const aiTokens = cleanAi.split(' ');
-  const aiWindow = new Set(aiTokens.slice(-14));
+  const aiWindow = new Set(aiTokens.slice(-18));
 
   let stripCount = 0;
-  while (stripCount < Math.min(4, heardTokens.length - 1)) {
+  while (stripCount < Math.min(6, heardTokens.length - 1)) {
     const normTok = heardTokens[stripCount].toLowerCase().replace(/[^a-z0-9]/g, '');
     if (!normTok || !aiWindow.has(normTok)) break;
     stripCount += 1;

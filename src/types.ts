@@ -170,3 +170,28 @@ export interface LibraryArchitectureMeta {
   totalAlternativePhrases: number;
   categoriesCount: number;
 }
+
+export type PersonalLanguageMode = 'auto' | 'ur' | 'en' | 'bilingual';
+export type PersonalEngineMode = 'local_bilingual' | 'gemini_server';
+
+export interface PersonalMessage {
+  id: string;
+  conversationId: string;
+  orderIndex: number;
+  role: 'owner' | 'assistant';
+  text: string;
+  sourceMode: 'voice' | 'text';
+  engineMode: PersonalEngineMode;
+  timestampIso: string;
+}
+
+export interface StoredPersonalConversation {
+  id: string;
+  ownerUid: string;
+  title: string;
+  languageMode: PersonalLanguageMode;
+  lastEngineUsed: PersonalEngineMode;
+  messageCount: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+}

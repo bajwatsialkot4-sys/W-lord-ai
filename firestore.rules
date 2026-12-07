@@ -162,6 +162,80 @@ service cloud.firestore {
       }
     }
 
+    function isValidPersonalConversation(data) {
+      return data.keys().hasAll([
+          'ownerUid', 'title', 'languageMode', 'lastEngineUsed',
+          'messageCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'title', 'languageMode', 'lastEngineUsed',
+          'messageCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.languageMode in ['auto', 'ur', 'en', 'bilingual']
+        && data.lastEngineUsed in ['local_bilingual', 'gemini_server']
+        && data.messageCount is number && data.messageCount >= 0 && data.messageCount <= 5000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPersonalMessage(data, personalConvId) {
+      return data.keys().hasAll([
+          'conversationId', 'ownerUid', 'orderIndex', 'role',
+          'text', 'sourceMode', 'engineMode', 'timestamp'
+        ])
+        && data.keys().hasOnly([
+          'conversationId', 'ownerUid', 'orderIndex', 'role',
+          'text', 'sourceMode', 'engineMode', 'timestamp'
+        ])
+        && data.conversationId == personalConvId
+        && isValidId(data.ownerUid)
+        && data.orderIndex is number && data.orderIndex >= 0 && data.orderIndex <= 5000
+        && data.role in ['owner', 'assistant']
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 16000
+        && data.sourceMode in ['voice', 'text']
+        && data.engineMode in ['local_bilingual', 'gemini_server']
+        && data.timestamp is timestamp;
+    }
+
+    match /personalConversations/{personalConvId} {
+      allow get: if isValidId(personalConvId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(personalConvId)
+        && isAdmin()
+        && isValidPersonalConversation(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(personalConvId)
+        && isAdmin()
+        && isValidPersonalConversation(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(personalConvId) && isAdmin();
+
+      match /messages/{messageId} {
+        allow get: if isValidId(personalConvId) && isValidId(messageId) && isAdmin();
+        allow list: if isValidId(personalConvId) && isAdmin();
+
+        allow create: if isValidId(personalConvId)
+          && isValidId(messageId)
+          && isAdmin()
+          && isValidPersonalMessage(incoming(), personalConvId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().timestamp == request.time
+          && existsAfter(/databases/$(database)/documents/personalConversations/$(personalConvId));
+
+        allow update: if false;
+        allow delete: if isValidId(personalConvId) && isValidId(messageId) && isAdmin();
+      }
+    }
+
     match /test/connection {
       allow get: if isSignedIn();
     }

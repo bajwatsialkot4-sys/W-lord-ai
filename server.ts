@@ -8,7 +8,61 @@ import { getLibraryArchitectureMeta, STARTER_SALES_LIBRARY } from './src/data/sa
 import { matchCustomerInput } from './src/utils/matchingEngine.ts';
 import { buildCustomerUrduTranslation } from './src/utils/urduAndSummary.ts';
 
+import { isGeminiConfigured, runPersonalAssistantTurn } from './src/server/gemini.ts';
+
 const PORT = Number(process.env.PORT || 3000);
+const ADMIN_EMAIL = 'ukusa2439@gmail.com';
+
+function readFirebaseWebApiKey(): string {
+  try {
+    const raw = fs.readFileSync(path.resolve(process.cwd(), 'firebase-applet-config.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { apiKey?: string };
+    return typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+async function verifyAdminBearerToken(authHeader: string | undefined): Promise<{
+  ok: boolean;
+  status: number;
+  error?: string;
+}> {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return { ok: false, status: 401, error: 'Missing admin authorization token.' };
+  }
+  const idToken = authHeader.slice('Bearer '.length).trim();
+  if (!idToken || idToken.length > 4096) {
+    return { ok: false, status: 401, error: 'Invalid authorization token.' };
+  }
+  const webApiKey = readFirebaseWebApiKey();
+  if (!webApiKey) {
+    return { ok: false, status: 500, error: 'Firebase configuration unavailable on server.' };
+  }
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(webApiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!resp.ok) {
+      return { ok: false, status: 401, error: 'Unable to verify Firebase session.' };
+    }
+    const data = (await resp.json()) as {
+      users?: Array<{ email?: string; emailVerified?: boolean }>;
+    };
+    const user = data.users?.[0];
+    if (!user || !user.email || !user.emailVerified || user.email.toLowerCase() !== ADMIN_EMAIL) {
+      return { ok: false, status: 403, error: 'Owner administrator account required.' };
+    }
+    return { ok: true, status: 200 };
+  } catch {
+    return { ok: false, status: 503, error: 'Authentication verification temporarily unavailable.' };
+  }
+}
 
 async function startServer() {
   const app = express();
@@ -24,6 +78,7 @@ async function startServer() {
       ok: true,
       mode: 'rule_based',
       paidApiRequired: false,
+      personalGeminiConfigured: isGeminiConfigured(),
       libraryMeta: meta,
     });
   });
@@ -40,6 +95,71 @@ async function startServer() {
       ...result,
       customerUrduTranslation: customerUrdu,
     });
+  });
+
+  app.post('/api/personal-ai', async (req, res) => {
+    const { message, languageMode, history } = req.body ?? {};
+    if (typeof message !== 'string' || !message.trim() || message.trim().length > 4000) {
+      res.status(400).json({ error: 'Message must be between 1 and 4000 characters.' });
+      return;
+    }
+
+    if (!isGeminiConfigured()) {
+      res.json({
+        available: false,
+        reason: 'gemini_not_configured',
+      });
+      return;
+    }
+
+    const authCheck = await verifyAdminBearerToken(req.headers.authorization);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ error: authCheck.error || 'Unauthorized.' });
+      return;
+    }
+
+    const validLang =
+      languageMode === 'ur' ||
+      languageMode === 'en' ||
+      languageMode === 'bilingual' ||
+      languageMode === 'auto'
+        ? languageMode
+        : 'auto';
+
+    const safeHistory: Array<{ role: 'owner' | 'assistant'; text: string }> = Array.isArray(history)
+      ? history
+          .slice(-10)
+          .filter(
+            (item): item is { role: 'owner' | 'assistant'; text: string } =>
+              Boolean(item) &&
+              (item.role === 'owner' || item.role === 'assistant') &&
+              typeof item.text === 'string' &&
+              item.text.trim().length > 0
+          )
+          .map((item) => ({
+            role: item.role,
+            text: item.text.trim().slice(0, 2000),
+          }))
+      : [];
+
+    try {
+      const replyText = await runPersonalAssistantTurn({
+        history: safeHistory,
+        message: message.trim(),
+        languageMode: validLang,
+      });
+      res.json({
+        available: true,
+        replyText,
+        engineMode: 'gemini_server',
+        model: 'gemini-4-hydrogen',
+      });
+    } catch {
+      res.json({
+        available: false,
+        reason: 'gemini_request_failed',
+      });
+    }
   });
 
   // --- VITE / STATIC FRONTEND SERVING ---

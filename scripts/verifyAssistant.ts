@@ -4,10 +4,27 @@ import path from 'node:path';
 import {
   composeContextualSalesReply,
   createInitialConversationMemory,
-} from '../src/utils/conversationEngine.ts';
+} from '../src/brain/conversationalBrain.ts';
+import {
+  computeAdaptiveEndpointDelayMs,
+  VoiceTurnManager,
+} from '../src/voice/turnManager.ts';
+import {
+  buildRollingHandoffSummary,
+  SessionContinuityManager,
+} from '../src/voice/sessionContinuity.ts';
+import {
+  BrowserFemaleVoiceProvider,
+  CustomClonedVoiceProvider,
+} from '../src/voice/voiceIdentity.ts';
+import {
+  classifySpeakingPace,
+  evaluateVadSpeechEnergy,
+} from '../src/audio/voiceAudioController.ts';
 import {
   analyzeAvailableVoices,
   checkAndRequestMicrophone,
+  isIOSDevice,
   isLikelyAiEchoTranscript,
   isLikelyIncompleteSentence,
   pickBestSpeechAlternative,
@@ -18,20 +35,36 @@ import {
 import { hydrateKbTuples, type KbCompactTuple, type KbManifest } from '../src/utils/knowledgeLoader.ts';
 import { matchCustomerInput, retrieveRelevantLibraryFacts } from '../src/utils/matchingEngine.ts';
 import {
+  composePersonalLocalReply,
+  createInitialPersonalMemory,
+  detectOwnerLanguage,
+} from '../src/brain/personalBrain.ts';
+import {
   cacheSalesLibraryInBatches,
   clearInMemoryOfflineCacheForTests,
+  deletePersonalConversationLocal,
   enqueueLocalMessage,
+  enqueuePersonalMessageLocal,
   getBrowserStorageQuotaEstimate,
+  getPendingPersonalSyncSnapshot,
   getPendingSyncSnapshot,
   isConversationRemoteCreated,
+  listPersonalConversationsLocal,
+  listPersonalMessagesLocal,
   loadCachedSalesLibraryOffline,
+  loadSessionCheckpoint,
   markConversationRemoteCreated,
   markConversationSynced,
   markMessageSynced,
+  markPersonalConversationSynced,
+  markPersonalMessageSynced,
+  saveSessionCheckpoint,
   upsertLocalConversation,
+  upsertPersonalConversationLocal,
 } from '../src/utils/offlineStorage.ts';
 import { getLibraryArchitectureMeta, STARTER_SALES_LIBRARY } from '../src/data/salesLibrary.ts';
 import { BUSINESS_FACTS, SHARED_RESPONSE_TEMPLATES } from '../src/data/knowledgeTemplates.ts';
+import type { LiveMessage } from '../src/types.ts';
 
 function fakeVoice(
   name: string,
@@ -663,11 +696,597 @@ async function runVerificationSuite() {
   const warmAvgMs = (performance.now() - warmStart) / 100;
   assert.ok(warmAvgMs < 25, `Warm 50k matching too slow: ${warmAvgMs.toFixed(3)}ms`);
 
+  // --- REBUILT LIVE BRAIN, FULL-DUPLEX TURN MANAGER & VOICE IDENTITY VERIFICATION ---
+
+  // 1. Adaptive endpointing delays
+  const fastQuestionDelay = computeAdaptiveEndpointDelayMs({
+    bufferedText: 'How much are custom hoodies?',
+    baseSilenceWindowMs: 1000,
+    sensitivity: 'normal',
+  });
+  assert.ok(fastQuestionDelay <= 550, `Expected fast endpointing <=550ms, got ${fastQuestionDelay}`);
+
+  const incompleteDelay = computeAdaptiveEndpointDelayMs({
+    bufferedText: 'I want fifty',
+    baseSilenceWindowMs: 1000,
+    sensitivity: 'normal',
+  });
+  assert.ok(incompleteDelay >= 1400, `Expected incomplete wait >=1400ms, got ${incompleteDelay}`);
+
+  // 2. Full-duplex TurnManager Overlap Case 1 (barge-in AFTER AI started speaking) & Case 2 (customer ALREADY speaking BEFORE AI playback begins)
+  const cancelReasons: string[] = [];
+  const committedTurns: string[] = [];
+  const turnMgr = new VoiceTurnManager({
+    onCancelAiPlayback: (reason) => cancelReasons.push(reason),
+    onCommitUserTurn: (txt) => {
+      committedTurns.push(txt);
+    },
+  });
+  turnMgr.setConfig({ strictEchoGuard: false, sensitivity: 'normal', baseSilenceWindowMs: 1000 });
+  turnMgr.startCall();
+
+  // Case 1: AI is speaking -> customer interrupts -> cancels playback immediately, strips AI bleed, discards old generation, never resumes
+  const gen1 = turnMgr.issueResponseGeneration();
+  const play1 = turnMgr.requestStartAiPlayback(
+    'Do you already have a logo file ready for your custom jerseys?',
+    gen1,
+    1000
+  );
+  assert.equal(play1.allowed, true);
+  assert.equal(turnMgr.getPhase(), 'ai_speaking');
+
+  // Self-echo alone is ignored (no false interruption)
+  const echoEval = turnMgr.handleRecognitionTranscript({
+    finalChunks: [],
+    interimChunk: 'file ready for your custom jerseys',
+    nowMs: 1200,
+  });
+  assert.equal(echoEval.shouldInterrupt, false);
+  assert.equal(turnMgr.getPhase(), 'ai_speaking');
+
+  // Genuine customer speech interrupts immediately and strips trailing bleed words
+  const bargeEval = turnMgr.handleRecognitionTranscript({
+    finalChunks: ['file ready wait actually make it red hoodies'],
+    interimChunk: '',
+    nowMs: 1600,
+  });
+  assert.equal(bargeEval.shouldInterrupt, true);
+  assert.equal(bargeEval.cleanedTranscript, 'wait actually make it red hoodies');
+  assert.equal(cancelReasons[cancelReasons.length - 1], 'case1_barge_in');
+  assert.notEqual(turnMgr.getActiveGeneration(), gen1, 'Old AI generation must stay invalidated');
+
+  turnMgr.flushNow();
+  assert.equal(committedTurns[0], 'wait actually make it red hoodies');
+
+  // Case 2a: Customer speaks WHILE phase is 'thinking' -> VAD onset immediately supersedes generation and yields floor
+  turnMgr.handleRecognitionTranscript({
+    finalChunks: ['How much are custom caps?'],
+    interimChunk: '',
+    nowMs: 2400,
+  });
+  turnMgr.flushNow(); // Phase is now 'thinking'
+  const gen2a = turnMgr.issueResponseGeneration();
+  turnMgr.handleVadSpeechStart(2500);
+  const play2aBlocked = turnMgr.requestStartAiPlayback(
+    'Got it, we manufacture caps right here in Sialkot.',
+    gen2a,
+    2550
+  );
+  assert.equal(play2aBlocked.allowed, false);
+  assert.equal(play2aBlocked.reason, 'superseded_generation');
+  assert.equal(cancelReasons[cancelReasons.length - 1], 'case2_pre_speech_yield');
+  assert.equal(turnMgr.getPhase(), 'user_speaking');
+
+  // Case 2b: Customer is ALREADY speaking when playback check fires on current token -> 'blocked_user_already_speaking'
+  const gen2b = turnMgr.issueResponseGeneration();
+  const play2bBlocked = turnMgr.requestStartAiPlayback(
+    'Got it, we manufacture red hoodies right here in Sialkot.',
+    gen2b,
+    2580
+  );
+  assert.equal(play2bBlocked.allowed, false);
+  assert.equal(play2bBlocked.reason, 'blocked_user_already_speaking');
+  assert.equal(cancelReasons[cancelReasons.length - 1], 'case2_pre_speech_yield');
+  assert.equal(turnMgr.getPhase(), 'user_speaking');
+  turnMgr.endCall();
+
+  // 3. VAD energy threshold evaluation
+  assert.equal(evaluateVadSpeechEnergy({ dbfs: -52, noiseFloorDbfs: -62, sensitivity: 'quiet' }), true);
+  assert.equal(evaluateVadSpeechEnergy({ dbfs: -52, noiseFloorDbfs: -62, sensitivity: 'noisy' }), false);
+  assert.equal(evaluateVadSpeechEnergy({ dbfs: -78, noiseFloorDbfs: -79, sensitivity: 'quiet' }), false);
+
+  // 4. Voice Identity Layer strict honesty verification
+  const browserVoice = new BrowserFemaleVoiceProvider().getProfile();
+  assert.equal(browserVoice.isClonedOwnerVoice, false);
+  assert.equal(browserVoice.ready, true);
+
+  const customSlotUnconfigured = new CustomClonedVoiceProvider();
+  assert.equal(customSlotUnconfigured.getProfile().ready, false);
+  assert.equal(customSlotUnconfigured.isSupported(), false);
+  assert.equal(
+    customSlotUnconfigured.speak({ text: 'Hello' }),
+    false,
+    'Unconfigured cloned voice slot must never fake speaking or claim active'
+  );
+
+  // 5. Conversational brain upgrades: multi-item cart, short contextual answers, hold/wait, repeat, & extended phonetic ASR
+  let brainMem = createInitialConversationMemory();
+  const b1 = composeContextualSalesReply('I need 75 football jerseys and 20 hoodies', brainMem, fullLibrary);
+  brainMem = b1.updatedMemory;
+  assert.equal(brainMem.itemsDiscussed.length, 2, 'Both jerseys and hoodies must remain in cart memory');
+
+  const bRemove = composeContextualSalesReply('Forget the hoodies please', brainMem, fullLibrary);
+  brainMem = bRemove.updatedMemory;
+  assert.equal(brainMem.itemsDiscussed.length, 1);
+  assert.equal(brainMem.itemsDiscussed[0].product, 'football jerseys');
+
+  const bWait = composeContextualSalesReply('Hold on one second', brainMem, fullLibrary);
+  brainMem = bWait.updatedMemory;
+  assert.match(bWait.responseEnglish, /take your time|listening/i);
+
+  const bAskDest = composeContextualSalesReply('Do you ship these?', brainMem, fullLibrary);
+  brainMem = bAskDest.updatedMemory;
+  // Walk or answer destination directly when destinationCountry was pending
+  brainMem = { ...brainMem, lastAssistantQuestionTopic: 'destinationCountry' };
+  const bShortCanada = composeContextualSalesReply('Canada', brainMem, fullLibrary);
+  brainMem = bShortCanada.updatedMemory;
+  assert.match(bShortCanada.responseEnglish, /Canada/i);
+
+  const bRepeat = composeContextualSalesReply('Can you repeat that?', brainMem, fullLibrary);
+  assert.match(bRepeat.responseEnglish, /Canada/i);
+
+  // Phonetic ASR normalization probes against 50,000 entries
+  const phoneticGersey = matchCustomerInput('Can you make custom gerseys with sub liminal print?', fullLibrary);
+  assert.equal(phoneticGersey.matched, true);
+  assert.match(phoneticGersey.responseEnglish, /sublimation|jersey|custom/i);
+
+  const phoneticMoq = matchCustomerInput('What is your em oh cue for trex suit?', fullLibrary);
+  assert.equal(phoneticMoq.matched, true);
+  assert.match(phoneticMoq.responseEnglish, /moq|minimum|tracksuit|owner/i);
+
+  // --- 12 REALISTIC CUSTOMER EXPERIENCE TESTS & LATENCY MEASUREMENTS ---
+
+  // Scenario 2 & 4: Speaking-pace adaptation & hesitation filler wait
+  assert.equal(classifySpeakingPace(10, 2200), 'fast');
+  assert.equal(classifySpeakingPace(4, 3400), 'slow');
+  assert.equal(
+    computeAdaptiveEndpointDelayMs({
+      bufferedText: 'How much are custom hoodies?',
+      baseSilenceWindowMs: 1000,
+      sensitivity: 'normal',
+      speakingPace: 'fast',
+    }) <= 340,
+    true,
+    'Fast speaker clear question must commit <=340ms'
+  );
+  assert.ok(
+    computeAdaptiveEndpointDelayMs({
+      bufferedText: 'I need hoodies um',
+      baseSilenceWindowMs: 1000,
+      sensitivity: 'normal',
+    }) >= 1400,
+    'Natural hesitation pause must wait patiently'
+  );
+
+  // Scenario 6 & 7: Manual stop + Post-TTS 1800ms self-echo tail immunity + genuine protected follow-up
+  const echoMgr = new VoiceTurnManager({
+    onCancelAiPlayback: () => {},
+    onCommitUserTurn: () => {},
+  });
+  echoMgr.setConfig({ strictEchoGuard: false, sensitivity: 'normal', baseSilenceWindowMs: 800 });
+  echoMgr.startCall();
+  const echoGen = echoMgr.issueResponseGeneration();
+  const playEcho = echoMgr.requestStartAiPlayback(
+    'We ship to Canada and our owner will confirm the courier cost shortly.',
+    echoGen,
+    10_000
+  );
+  assert.equal(playEcho.allowed, true);
+  // Playback completes cleanly at t=12_000ms
+  echoMgr.finishAiPlayback(echoGen, 12_000);
+  assert.equal(echoMgr.getPhase(), 'listening');
+
+  // Trailing speakerphone bleed arrives 750ms AFTER TTS finished -> MUST be suppressed as self-echo!
+  const postTtsEcho = echoMgr.handleRecognitionTranscript({
+    finalChunks: ['confirm the courier cost shortly'],
+    interimChunk: '',
+    nowMs: 12_750,
+  });
+  assert.equal(postTtsEcho.reason, 'ignored_ai_echo');
+  assert.equal(echoMgr.getBufferedPreview(), '');
+
+  // Genuine customer short answer ("Canada" or "Wait") arrives right after TTS -> MUST NOT be swallowed!
+  const genuineReplyAfterTts = echoMgr.handleRecognitionTranscript({
+    finalChunks: ['Wait'],
+    interimChunk: '',
+    nowMs: 12_900,
+  });
+  assert.notEqual(genuineReplyAfterTts.reason, 'ignored_ai_echo');
+  assert.equal(echoMgr.getBufferedPreview(), 'Wait');
+
+  // Scenario 6: Immediate manual stop during playback returns cleanly to listening
+  echoMgr.flushNow();
+  const genManual = echoMgr.issueResponseGeneration();
+  echoMgr.requestStartAiPlayback('Sure, I am listening.', genManual, 14_000);
+  echoMgr.interruptAi('manual', 14_300);
+  assert.equal(echoMgr.getPhase(), 'listening');
+  assert.notEqual(echoMgr.getActiveGeneration(), genManual);
+  echoMgr.endCall();
+
+  // Scenario 8: Compound multi-intent + same-quantity switch + turnaround reasoning
+  let semanticMem = createInitialConversationMemory();
+  const compoundRes = composeContextualSalesReply(
+    'do u guys make hoodies and ship to texas? how fast',
+    semanticMem,
+    fullLibrary
+  );
+  semanticMem = compoundRes.updatedMemory;
+  assert.match(compoundRes.responseEnglish, /hoodie/i);
+  assert.match(compoundRes.responseEnglish, /usa/i);
+  assert.match(compoundRes.responseEnglish, /owner|delivery|production/i);
+  assert.ok(semanticMem.unansweredQuestions.length >= 1, 'Pending owner questions must be recorded');
+
+  const switchSameQty1 = composeContextualSalesReply(
+    'Quote me 60 hoodies please',
+    createInitialConversationMemory(),
+    fullLibrary
+  );
+  const switchSameQty2 = composeContextualSalesReply(
+    'What about tracksuits with the same quantity?',
+    switchSameQty1.updatedMemory,
+    fullLibrary
+  );
+  assert.equal(switchSameQty2.updatedMemory.itemsDiscussed.length, 2);
+  assert.equal(switchSameQty2.updatedMemory.itemsDiscussed[1].product, 'tracksuits');
+  assert.equal(switchSameQty2.updatedMemory.itemsDiscussed[1].quantity, '60 hoodies');
+  assert.match(switchSameQty2.responseEnglish, /tracksuits/i);
+
+  // Scenario 10 & 11: Context-preserving reconnect + Simulated 1-hour (3,600s) multi-rotation test + zero duplicates
+  clearInMemoryOfflineCacheForTests();
+  const simConvId = 'conv_1hr_sim_01';
+  const simStartMs = 1_700_000_000_000;
+  let continuity = new SessionContinuityManager(simConvId, simStartMs, {
+    softRotateAfterMs: 270_000, // 4.5m proactive rotation
+    hardRotateAfterMs: 480_000,
+    idleQuietGapMs: 1_500,
+  });
+  let hourMem = createInitialConversationMemory();
+  const hourMsgs: LiveMessage[] = [];
+  let hourOrder = 0;
+
+  // Verify duplicate turn suppression across ASR/network reconnect seams
+  assert.equal(continuity.isDuplicateTurnText('I need 80 football jerseys', simStartMs + 1000), false);
+  assert.equal(continuity.isDuplicateTurnText('I need 80 football jerseys', simStartMs + 2100), true);
+
+  // Check rotation safety: must NEVER rotate while user is speaking or preview non-empty
+  assert.equal(
+    continuity.shouldProactivelyRotate({
+      phase: 'user_speaking',
+      bufferedPreview: '',
+      nowMs: simStartMs + 300_000,
+    }),
+    false
+  );
+  assert.equal(
+    continuity.shouldProactivelyRotate({
+      phase: 'listening',
+      bufferedPreview: 'wait I want',
+      nowMs: simStartMs + 300_000,
+    }),
+    false
+  );
+
+  // Simulate 12 continuous 5-minute intervals = 3,600 seconds (60 minutes) across proactive rotations & 1 forced network drop
+  const sampleHourPrompts = [
+    'Hi, my name is Sarah Lee and I need 80 football jerseys',
+    'How much do 80 football jerseys cost?',
+    'Please ship them to London UK',
+    'Can you also add 30 hoodies with the same logo?',
+    'What fabric GSM do you recommend for UK hoodies?',
+    'Can we use sublimation on the jerseys and embroidery on hoodies?',
+    'What is your MOQ if we add tracksuits later?',
+    'How fast is production and DHL delivery to London?',
+    'Do you offer pre-production samples?',
+    'Do you accept Payoneer payment?',
+    'My email is sarah.lee@fcacademy.co.uk',
+    'Thank you, please pass everything to the owner for confirmed quote.',
+  ];
+
+  for (let step = 0; step < 12; step++) {
+    const turnMs = simStartMs + step * 300_000 + 5_000; // Every 5 minutes up to 55m+
+    const prompt = sampleHourPrompts[step];
+    const reply = composeContextualSalesReply(prompt, hourMem, fullLibrary);
+    hourMem = reply.updatedMemory;
+
+    const cMsg: LiveMessage = {
+      id: `sim_msg_c_${step}`,
+      orderIndex: hourOrder++,
+      speaker: 'customer',
+      englishText: prompt,
+      urduText: reply.customerUrduTranslation,
+      sourceMode: 'voice',
+      timestampIso: new Date(turnMs).toISOString(),
+    };
+    const aMsg: LiveMessage = {
+      id: `sim_msg_a_${step}`,
+      orderIndex: hourOrder++,
+      speaker: 'assistant',
+      englishText: reply.responseEnglish,
+      urduText: reply.responseUrdu,
+      sourceMode: 'voice',
+      timestampIso: new Date(turnMs + 120).toISOString(),
+    };
+
+    assert.equal(continuity.registerMessageId(cMsg.id, cMsg.orderIndex), true);
+    assert.equal(continuity.registerMessageId(aMsg.id, aMsg.orderIndex), true);
+    // Re-registering same ID must return false (zero duplicate protection)
+    assert.equal(continuity.registerMessageId(cMsg.id, cMsg.orderIndex), false);
+
+    hourMsgs.push(cMsg, aMsg);
+    await enqueueLocalMessage({
+      id: cMsg.id,
+      conversationId: simConvId,
+      ownerUid: 'sim_user',
+      message: cMsg,
+      synced: false,
+      createdAtMs: turnMs,
+    });
+    // Simulate accidental duplicate enqueue on reconnect -> must return false
+    const dupInsert = await enqueueLocalMessage({
+      id: cMsg.id,
+      conversationId: simConvId,
+      ownerUid: 'sim_user',
+      message: cMsg,
+      synced: false,
+      createdAtMs: turnMs,
+    });
+    assert.equal(dupInsert, false, 'Duplicate local message enqueue must be blocked');
+
+    continuity.markActivity(turnMs + 2_000);
+
+    // Trigger proactive rotation once quiet gap passes (after 4.5 min mark) or simulated network drop on step 5
+    const checkMs = turnMs + 280_000;
+    if (step === 5) {
+      const dropSummary = continuity.rotateSegment({
+        reason: 'network_drop',
+        memory: hourMem,
+        messages: hourMsgs,
+        nowMs: checkMs,
+      });
+      await saveSessionCheckpoint({
+        id: simConvId,
+        snapshot: continuity.toSnapshot(checkMs),
+        summary: dropSummary.summaryData,
+        updatedAtMs: checkMs,
+      });
+      // Restore continuity from saved checkpoint (simulating browser/transport reconnect recovery)
+      const loadedCp = await loadSessionCheckpoint(simConvId);
+      assert.ok(loadedCp, 'Checkpoint must load after disconnect');
+      continuity = SessionContinuityManager.fromCheckpoint(loadedCp.snapshot);
+    } else if (
+      continuity.shouldProactivelyRotate({
+        phase: 'listening',
+        bufferedPreview: '',
+        nowMs: checkMs,
+      })
+    ) {
+      const handoff = continuity.rotateSegment({
+        reason: 'proactive_age',
+        memory: hourMem,
+        messages: hourMsgs,
+        nowMs: checkMs,
+      });
+      await saveSessionCheckpoint({
+        id: simConvId,
+        snapshot: continuity.toSnapshot(checkMs),
+        summary: handoff.summaryData,
+        updatedAtMs: checkMs,
+      });
+    }
+  }
+
+  // Final checkpoint at exactly 3,600 seconds (60 minutes)
+  const endHourMs = simStartMs + 3_600_000;
+  const finalHourSnap = continuity.toSnapshot(endHourMs);
+  const finalHandoff = buildRollingHandoffSummary({
+    memory: hourMem,
+    messages: hourMsgs,
+    snapshot: finalHourSnap,
+    nowMs: endHourMs,
+  });
+  assert.equal(continuity.getElapsedSeconds(endHourMs), 3600);
+  assert.ok(finalHourSnap.proactiveRotationCount >= 10, 'Expected proactive segment rotations across 1 hour');
+  assert.equal(finalHourSnap.reconnectCount, 1);
+  assert.equal(finalHandoff.customerName, 'Sarah Lee');
+  assert.equal(finalHandoff.customerContact, 'sarah.lee@fcacademy.co.uk');
+  assert.equal(finalHandoff.destinationCountry, 'the UK');
+  assert.match(finalHandoff.itemsSummary, /football jerseys/i);
+  assert.match(finalHandoff.itemsSummary, /hoodies/i);
+  assert.ok(finalHandoff.unansweredQuestions.length >= 2);
+  assert.match(finalHandoff.continuityNote, /60m 0s/);
+
+  // Scenario 12: Android Chrome vs iOS Safari SpeechRecognition continuous branching
+  const origNavDesc2 = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Mobile',
+        platform: 'iPhone',
+        maxTouchPoints: 5,
+      },
+      configurable: true,
+      writable: true,
+    });
+    assert.equal(isIOSDevice(), true, 'iPhone UA must disable buggy continuous=true stream mode');
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 Chrome/124.0 Mobile',
+        platform: 'Linux armv8l',
+        maxTouchPoints: 5,
+      },
+      configurable: true,
+      writable: true,
+    });
+    assert.equal(isIOSDevice(), false, 'Android Chrome must keep continuous=true listening enabled');
+  } finally {
+    if (origNavDesc2) Object.defineProperty(globalThis, 'navigator', origNavDesc2);
+  }
+
+  // Measure simulated turn commit -> AI decision -> TTS request invocation latency (fast speaker baseline)
+  const fastEndpointWaitMs = computeAdaptiveEndpointDelayMs({
+    bufferedText: 'How much for 50 hoodies?',
+    baseSilenceWindowMs: 1000,
+    sensitivity: 'normal',
+    speakingPace: 'fast',
+  });
+  const tReplyStart = performance.now();
+  const fastBrainOut = composeContextualSalesReply(
+    'How much for 50 hoodies?',
+    createInitialConversationMemory(),
+    fullLibrary
+  );
+  const brainComputeMs = performance.now() - tReplyStart;
+  assert.ok(fastBrainOut.responseEnglish.length > 10);
+  const simulatedCommitToFirstAudioMs = fastEndpointWaitMs + brainComputeMs;
+  assert.ok(
+    simulatedCommitToFirstAudioMs < 500,
+    `Expected simulated turn-to-audio start <500ms, got ${simulatedCommitToFirstAudioMs.toFixed(1)}ms`
+  );
+
+  // --- TWO-BRAIN UPGRADE VERIFICATION (FRIENDLY OPENING, SLANG, PERSONAL AI, ISOLATION) ---
+
+  // Part A-1: Friendly human-style small-talk opening + natural transition
+  let casualMem = createInitialConversationMemory();
+  const c1 = composeContextualSalesReply('Hi', casualMem, fullLibrary);
+  casualMem = c1.updatedMemory;
+  assert.match(c1.responseEnglish, /how (?:are you|is your day|are things)/i);
+  assert.equal(casualMem.smallTalkStage, 1);
+
+  const c2 = composeContextualSalesReply("I'm good thanks, how are you?", casualMem, fullLibrary);
+  casualMem = c2.updatedMemory;
+  assert.match(c2.responseEnglish, /looking for something specific|exploring|browsing|work on/i);
+  assert.equal(casualMem.smallTalkStage, 2);
+
+  const c3 = composeContextualSalesReply('Just exploring for now', casualMem, fullLibrary);
+  casualMem = c3.updatedMemory;
+  assert.match(c3.responseEnglish, /hoodies|sportswear|jerseys|jackets/i);
+  assert.equal(casualMem.smallTalkStage, 3);
+
+  // Part A-2: Immediate business query bypasses small talk directly
+  const directBiz = composeContextualSalesReply(
+    'Hi, how much for 50 black hoodies shipped to UK?',
+    createInitialConversationMemory(),
+    fullLibrary
+  );
+  assert.doesNotMatch(directBiz.responseEnglish, /how are you doing today/i);
+  assert.match(directBiz.responseEnglish, /hoodie|uk|owner|quote|price/i);
+
+  // Part A-3: Streetwear slang & nuanced dialogue scenario matching
+  const slangOut = composeContextualSalesReply(
+    'Yo we tryna drop shoulder cut n sew merch hoodies, French terry vs fleece?',
+    createInitialConversationMemory(),
+    fullLibrary
+  );
+  assert.match(slangOut.responseEnglish, /french terry|fleece|hoodie/i);
+
+  // Part B-1: Personal AI Bilingual (Urdu script + Roman Urdu + English + multi-turn refinement)
+  assert.equal(detectOwnerLanguage('سلام، مجھے مدد چاہیے'), 'urdu_script');
+  assert.equal(detectOwnerLanguage('Mujhe customer ke liye reply likh do'), 'roman_urdu');
+  assert.equal(detectOwnerLanguage('Write a product description for hoodies'), 'english');
+
+  let pMem = createInitialPersonalMemory();
+  const pUrdu = composePersonalLocalReply(
+    'سلام، کسٹمر کو 50 ہوڈیز کا جواب انگریزی میں لکھ دیں',
+    pMem,
+    { languageMode: 'auto', library: fullLibrary }
+  );
+  pMem = pUrdu.updatedMemory;
+  assert.equal(pUrdu.detectedLanguage, 'urdu_script');
+  assert.match(pUrdu.replyText, /W LORD MARKET/i);
+
+  const pRefine = composePersonalLocalReply(
+    'Isay aur chota kar do aur Payoneer add karo',
+    pMem,
+    { languageMode: 'auto', library: fullLibrary }
+  );
+  pMem = pRefine.updatedMemory;
+  assert.match(pRefine.replyText, /Payoneer/i);
+
+  const pTranslate = composePersonalLocalReply(
+    'English mein translate karo: hum Payoneer accept karte hain aur 50 hoodies ke liye apna logo file bhej dein',
+    pMem,
+    { languageMode: 'auto', library: fullLibrary }
+  );
+  assert.match(pTranslate.replyText, /Payoneer/i);
+  assert.match(pTranslate.replyText, /logo/i);
+
+  const pDesc = composePersonalLocalReply(
+    'Write a clean product description for football jerseys',
+    createInitialPersonalMemory(),
+    { languageMode: 'auto', library: fullLibrary }
+  );
+  assert.match(pDesc.replyText, /sublimation|polyester|football/i);
+  assert.doesNotMatch(pDesc.replyText, /\$\d+/);
+
+  const pTech = composePersonalLocalReply(
+    'Netlify par Live Gemini server kyun nahi chalta?',
+    createInitialPersonalMemory(),
+    { languageMode: 'auto', library: fullLibrary }
+  );
+  assert.match(pTech.replyText, /Netlify/i);
+  assert.match(pTech.replyText, /static|server|GEMINI_API_KEY/i);
+
+  // Part B-2: Offline IndexedDB isolation between Customer queue and Personal AI queue
+  clearInMemoryOfflineCacheForTests();
+  await upsertPersonalConversationLocal({
+    id: 'pconv_isolated_1',
+    ownerUid: 'admin_uid_1',
+    title: 'Owner private draft',
+    languageMode: 'auto',
+    lastEngineUsed: 'local_bilingual',
+    messageCount: 1,
+    createdAtMs: Date.now(),
+    updatedAtMs: Date.now(),
+    synced: false,
+  });
+  await enqueuePersonalMessageLocal({
+    id: 'pmsg_isolated_1',
+    conversationId: 'pconv_isolated_1',
+    ownerUid: 'admin_uid_1',
+    message: {
+      id: 'pmsg_isolated_1',
+      conversationId: 'pconv_isolated_1',
+      orderIndex: 0,
+      role: 'owner',
+      text: 'Private note',
+      sourceMode: 'text',
+      engineMode: 'local_bilingual',
+      timestampIso: new Date().toISOString(),
+    },
+    synced: false,
+    createdAtMs: Date.now(),
+  });
+
+  const custSnap = await getPendingSyncSnapshot();
+  assert.equal(custSnap.pendingCount, 0, 'Customer sync queue must stay 100% isolated from Personal AI');
+  const persSnap = await getPendingPersonalSyncSnapshot();
+  assert.equal(persSnap.conversations.length, 1);
+  assert.equal(persSnap.messages.length, 1);
+  assert.equal((await listPersonalConversationsLocal()).length, 1);
+  assert.equal((await listPersonalMessagesLocal('pconv_isolated_1')).length, 1);
+
+  await markPersonalMessageSynced('pmsg_isolated_1');
+  await markPersonalConversationSynced('pconv_isolated_1');
+  assert.equal((await getPendingPersonalSyncSnapshot()).pendingCount, 0);
+  await deletePersonalConversationLocal('pconv_isolated_1');
+  assert.equal((await listPersonalConversationsLocal()).length, 0);
+
   const kbRawBytes = manifest.chunks.reduce((acc, c) => acc + c.bytes, 0);
   const heapUsedMb = (process.memoryUsage().heapUsed / (1024 * 1024)).toFixed(1);
 
   console.log(
-    `All assertions passed! 50k Entries: ${fullLibrary.length}, Phrasings: ${meta.totalAlternativePhrases}, Categories: ${meta.categoriesCount}, Chunk Payload: ${(kbRawBytes / (1024 * 1024)).toFixed(2)} MB (${manifest.chunks.length} chunks), 50k Index Build: ${indexBuildMs.toFixed(1)}ms, Avg 30-turn reply: ${avgTurnLatencyMs.toFixed(2)}ms, Warm 50k match: ${warmAvgMs.toFixed(3)}ms, Heap: ${heapUsedMb} MB`
+    `All 12 customer-experience, Two-Brain & isolation checks passed! 50k Entries: ${fullLibrary.length}, Phrasings: ${meta.totalAlternativePhrases}, Categories: ${meta.categoriesCount}, Payload: ${(kbRawBytes / (1024 * 1024)).toFixed(2)} MB (${manifest.chunks.length} chunks), 50k Index Build: ${indexBuildMs.toFixed(1)}ms, Brain Reply: ${brainComputeMs.toFixed(2)}ms, Fast Endpoint+Brain Latency: ${simulatedCommitToFirstAudioMs.toFixed(1)}ms, Avg 30-turn reply: ${avgTurnLatencyMs.toFixed(2)}ms, Warm 50k match: ${warmAvgMs.toFixed(3)}ms, 1-hr Sim Rotations: ${finalHourSnap.proactiveRotationCount} (+${finalHourSnap.reconnectCount} reconnect), Heap: ${heapUsedMb} MB`
   );
 }
 

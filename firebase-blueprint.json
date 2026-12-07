@@ -149,6 +149,100 @@
         "sourceMode",
         "timestamp"
       ]
+    },
+    "PersonalConversation": {
+      "title": "PersonalConversation",
+      "description": "Private owner-only conversation session for My Personal AI (strictly isolated from customer Admin History).",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "languageMode": {
+          "type": "string",
+          "enum": ["auto", "ur", "en", "bilingual"]
+        },
+        "lastEngineUsed": {
+          "type": "string",
+          "enum": ["local_bilingual", "gemini_server"]
+        },
+        "messageCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "title",
+        "languageMode",
+        "lastEngineUsed",
+        "messageCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PersonalMessage": {
+      "title": "PersonalMessage",
+      "description": "Private owner message or assistant reply inside My Personal AI.",
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderIndex": {
+          "type": "number"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "assistant"]
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "sourceMode": {
+          "type": "string",
+          "enum": ["voice", "text"]
+        },
+        "engineMode": {
+          "type": "string",
+          "enum": ["local_bilingual", "gemini_server"]
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "conversationId",
+        "ownerUid",
+        "orderIndex",
+        "role",
+        "text",
+        "sourceMode",
+        "engineMode",
+        "timestamp"
+      ]
     }
   },
   "firestore": {
@@ -163,6 +257,14 @@
     "/conversations/{conversationId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/ConversationMessage" },
       "description": "Chronological conversation messages with English transcript and Urdu translation."
+    },
+    "/personalConversations/{personalConvId}": {
+      "schema": { "$ref": "#/entities/PersonalConversation" },
+      "description": "Owner-only private Personal AI conversations."
+    },
+    "/personalConversations/{personalConvId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/PersonalMessage" },
+      "description": "Owner-only private Personal AI messages."
     }
   }
 }

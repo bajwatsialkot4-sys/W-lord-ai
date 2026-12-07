@@ -16,7 +16,7 @@ export interface GeminiHealthReport {
 }
 
 const TEXT_MODEL = 'gemini-4-hydrogen';
-const LIVE_MODEL = 'gemini-3.8-live';
+const LIVE_MODEL = 'gemini-4-live';
 
 function parseMaybeJsonError(raw: string): string {
   const trimmed = raw.trim();
@@ -185,7 +185,7 @@ export async function verifyGeminiApiConnection(): Promise<GeminiHealthReport> {
 
   try {
     const ai = createGeminiClient();
-    const aiAlpha = createGeminiClient('v1alpha');
+    const aiBeta = createGeminiClient('v1beta');
     let textApiOk = false;
     let textError = '';
 
@@ -202,7 +202,7 @@ export async function verifyGeminiApiConnection(): Promise<GeminiHealthReport> {
       textError = extractErrorMessage(err, 'Gemini text API check failed.');
     }
 
-    const liveResult = await testGeminiLiveHandshake(aiAlpha, true);
+    const liveResult = await testGeminiLiveHandshake(aiBeta, true);
     const ok = liveResult.ok;
     const bestError =
       ok
@@ -325,13 +325,61 @@ export async function runTextChatTurn(
   return (response.text || '').trim();
 }
 
+export async function runPersonalAssistantTurn(params: {
+  history: Array<{ role: 'owner' | 'assistant'; text: string }>;
+  message: string;
+  languageMode?: 'auto' | 'ur' | 'en' | 'bilingual';
+}): Promise<string> {
+  const ai = createGeminiClient();
+  const excerpt = await getVerifiedWebsiteExcerpt();
+  const langInstruction =
+    params.languageMode === 'ur'
+      ? 'Respond primarily in natural Urdu (Arabic script اردو) unless providing requested English drafts.'
+      : params.languageMode === 'en'
+      ? 'Respond in clear, natural English.'
+      : params.languageMode === 'bilingual'
+      ? 'Respond clearly in Urdu (Arabic script اردو) or Roman Urdu with copy-ready English drafts where helpful.'
+      : 'Match the owner’s language naturally: Urdu Arabic script if they write Urdu script, Roman Urdu if they write Roman Urdu, or English if they write English. Always keep English customer drafts in clear international business English.';
+
+  const systemInstruction = `You are the private W LORD Personal AI assistant exclusively for the business owner of W LORD MARKET (Sialkot, Pakistan — custom hoodies, sportswear, football/basketball uniforms, tracksuits, T-shirts, polos, jackets, leather jackets).
+You help the owner privately with:
+1. Answering questions clearly (business, technical, Google AI Studio, Firebase, Netlify, marketing, and general topics).
+2. Translating Urdu or Roman Urdu thoughts into natural, buyer-ready international business English.
+3. Drafting polite customer replies, quotes/requests for specs, and product descriptions.
+4. Helping prepare customer negotiations (Payoneer accepted, MOQ varies by style, worldwide DHL/FedEx shipping, pre-production samples).
+
+Rules:
+- ${langInstruction}
+- Never invent unverified wholesale dollar prices or private Payoneer email addresses—tell the owner where to insert final verified numbers if needed.
+- Never leak API keys or system secrets.
+- Be warm, concise, practical, and honest.
+
+Verified W LORD MARKET reference:\n${excerpt}`;
+
+  const historyText = params.history
+    .slice(-10)
+    .map((h) => `${h.role === 'owner' ? 'Owner' : 'Personal AI'}: ${h.text}`)
+    .join('\n');
+
+  const response = await ai.models.generateContent({
+    model: TEXT_MODEL,
+    contents: `Previous conversation:\n${historyText || '(New conversation)'}\n\nOwner: "${params.message}"\n\nReply:`,
+    config: {
+      systemInstruction,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+    },
+  });
+
+  return (response.text || '').trim();
+}
+
 export async function connectGeminiLiveSession(callbacks: {
   onopen: () => void;
   onmessage: (message: LiveServerMessage) => void;
   onerror: (err: unknown) => void;
   onclose: (reason?: string) => void;
 }) {
-  const ai = createGeminiClient('v1alpha');
+  const ai = createGeminiClient('v1beta');
   const excerpt = await getVerifiedWebsiteExcerpt();
   const systemInstruction = buildSalesSystemInstruction(excerpt);
 

@@ -1,10 +1,29 @@
-import type { ConversationSummaryData, LiveMessage, SalesLibraryEntry } from '../types.ts';
+import type {
+  ConversationSummaryData,
+  LiveMessage,
+  PersonalEngineMode,
+  PersonalLanguageMode,
+  PersonalMessage,
+  SalesLibraryEntry,
+  StoredPersonalConversation,
+} from '../types.ts';
+import type { SessionContinuitySnapshot } from '../voice/sessionContinuity.ts';
 
 const DB_NAME = 'wlord_ai_offline_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 3;
 const STORE_LIBRARY = 'library_cache';
 const STORE_CONVERSATIONS = 'pending_conversations';
 const STORE_MESSAGES = 'pending_messages';
+const STORE_CHECKPOINTS = 'session_checkpoints';
+const STORE_PERSONAL_CONVS = 'personal_conversations';
+const STORE_PERSONAL_MSGS = 'personal_messages';
+
+export interface SessionCheckpointRecord {
+  id: string; // conversationId
+  snapshot: SessionContinuitySnapshot;
+  summary?: Partial<ConversationSummaryData>;
+  updatedAtMs: number;
+}
 
 export interface OfflineConversationRecord {
   id: string;
@@ -41,6 +60,9 @@ export interface OfflineLibraryCacheStats {
 // In-memory mirror so unit tests, SSR, or restricted browsers still get zero-duplicate queuing
 const memoryConversations = new Map<string, OfflineConversationRecord>();
 const memoryMessages = new Map<string, OfflineMessageRecord>();
+const memoryCheckpoints = new Map<string, SessionCheckpointRecord>();
+const memoryPersonalConvs = new Map<string, OfflinePersonalConversationRecord>();
+const memoryPersonalMsgs = new Map<string, OfflinePersonalMessageRecord>();
 let memoryCachedLibrary: SalesLibraryEntry[] | null = null;
 let memoryLibraryStats: OfflineLibraryCacheStats = {
   cached: false,
@@ -50,6 +72,28 @@ let memoryLibraryStats: OfflineLibraryCacheStats = {
   cachedAtMs: null,
   storageMode: 'memory',
 };
+
+export interface OfflinePersonalConversationRecord {
+  id: string;
+  ownerUid: string;
+  title: string;
+  languageMode: PersonalLanguageMode;
+  lastEngineUsed: PersonalEngineMode;
+  messageCount: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  remoteCreated?: boolean;
+  synced: boolean;
+}
+
+export interface OfflinePersonalMessageRecord {
+  id: string;
+  conversationId: string;
+  ownerUid: string;
+  message: PersonalMessage;
+  synced: boolean;
+  createdAtMs: number;
+}
 
 function hasIndexedDB(): boolean {
   return typeof window !== 'undefined' && typeof window.indexedDB !== 'undefined';
@@ -71,6 +115,15 @@ function openOfflineDb(): Promise<IDBDatabase | null> {
         }
         if (!db.objectStoreNames.contains(STORE_MESSAGES)) {
           db.createObjectStore(STORE_MESSAGES, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_CHECKPOINTS)) {
+          db.createObjectStore(STORE_CHECKPOINTS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_PERSONAL_CONVS)) {
+          db.createObjectStore(STORE_PERSONAL_CONVS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_PERSONAL_MSGS)) {
+          db.createObjectStore(STORE_PERSONAL_MSGS, { keyPath: 'id' });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -301,15 +354,68 @@ export async function upsertLocalConversation(
   }
 }
 
-export async function enqueueLocalMessage(record: OfflineMessageRecord): Promise<void> {
+export async function enqueueLocalMessage(record: OfflineMessageRecord): Promise<boolean> {
+  const existingMem = memoryMessages.get(record.id);
+  if (existingMem) {
+    // Preserve original synced status and never create duplicate queue entries for the same ID
+    if (existingMem.synced || existingMem.message.englishText === record.message.englishText) {
+      return false;
+    }
+  }
   memoryMessages.set(record.id, record);
+  const db = await openOfflineDb();
+  if (!db) return true;
+  try {
+    const tx = db.transaction(STORE_MESSAGES, 'readwrite');
+    const store = tx.objectStore(STORE_MESSAGES);
+    const existingDb = (await txRequest(store.get(record.id))) as OfflineMessageRecord | undefined;
+    if (existingDb?.synced) {
+      memoryMessages.set(record.id, existingDb);
+      return false;
+    }
+    await txRequest(store.put(record));
+    return true;
+  } catch {
+    return true;
+  } finally {
+    db.close();
+  }
+}
+
+export async function saveSessionCheckpoint(
+  record: SessionCheckpointRecord
+): Promise<void> {
+  memoryCheckpoints.set(record.id, record);
   const db = await openOfflineDb();
   if (!db) return;
   try {
-    const tx = db.transaction(STORE_MESSAGES, 'readwrite');
-    await txRequest(tx.objectStore(STORE_MESSAGES).put(record));
+    const tx = db.transaction(STORE_CHECKPOINTS, 'readwrite');
+    await txRequest(tx.objectStore(STORE_CHECKPOINTS).put(record));
   } catch {
-    // Keep in memory fallback
+    // Keep memory checkpoint fallback
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadSessionCheckpoint(
+  conversationId: string
+): Promise<SessionCheckpointRecord | null> {
+  const mem = memoryCheckpoints.get(conversationId);
+  const db = await openOfflineDb();
+  if (!db) return mem ?? null;
+  try {
+    const tx = db.transaction(STORE_CHECKPOINTS, 'readonly');
+    const rec = (await txRequest(tx.objectStore(STORE_CHECKPOINTS).get(conversationId))) as
+      | SessionCheckpointRecord
+      | undefined;
+    if (rec) {
+      memoryCheckpoints.set(conversationId, rec);
+      return rec;
+    }
+    return mem ?? null;
+  } catch {
+    return mem ?? null;
   } finally {
     db.close();
   }
@@ -542,7 +648,271 @@ export async function loadChunkedKbFromIndexedDB(expectedVersion: string): Promi
   }
 }
 
+export async function upsertPersonalConversationLocal(
+  record: OfflinePersonalConversationRecord
+): Promise<void> {
+  const prevMem = memoryPersonalConvs.get(record.id);
+  let merged: OfflinePersonalConversationRecord = {
+    ...record,
+    remoteCreated: Boolean(record.remoteCreated || prevMem?.remoteCreated),
+  };
+  memoryPersonalConvs.set(record.id, merged);
+  const db = await openOfflineDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction(STORE_PERSONAL_CONVS, 'readwrite');
+    const store = tx.objectStore(STORE_PERSONAL_CONVS);
+    const existing = (await txRequest(store.get(record.id))) as
+      | OfflinePersonalConversationRecord
+      | undefined;
+    if (existing?.remoteCreated && !merged.remoteCreated) {
+      merged = { ...merged, remoteCreated: true };
+      memoryPersonalConvs.set(record.id, merged);
+    }
+    await txRequest(store.put(merged));
+  } catch {
+    // Keep memory mirror
+  } finally {
+    db.close();
+  }
+}
+
+export async function enqueuePersonalMessageLocal(
+  record: OfflinePersonalMessageRecord
+): Promise<boolean> {
+  const existingMem = memoryPersonalMsgs.get(record.id);
+  if (existingMem && (existingMem.synced || existingMem.message.text === record.message.text)) {
+    return false;
+  }
+  memoryPersonalMsgs.set(record.id, record);
+  const db = await openOfflineDb();
+  if (!db) return true;
+  try {
+    const tx = db.transaction(STORE_PERSONAL_MSGS, 'readwrite');
+    const store = tx.objectStore(STORE_PERSONAL_MSGS);
+    const existingDb = (await txRequest(store.get(record.id))) as
+      | OfflinePersonalMessageRecord
+      | undefined;
+    if (existingDb?.synced) {
+      memoryPersonalMsgs.set(record.id, existingDb);
+      return false;
+    }
+    await txRequest(store.put(record));
+    return true;
+  } catch {
+    return true;
+  } finally {
+    db.close();
+  }
+}
+
+export async function listPersonalConversationsLocal(): Promise<StoredPersonalConversation[]> {
+  const convMap = new Map<string, OfflinePersonalConversationRecord>();
+  for (const c of memoryPersonalConvs.values()) convMap.set(c.id, c);
+
+  const db = await openOfflineDb();
+  if (db) {
+    try {
+      const tx = db.transaction(STORE_PERSONAL_CONVS, 'readonly');
+      const all = (await txRequest(
+        tx.objectStore(STORE_PERSONAL_CONVS).getAll()
+      )) as OfflinePersonalConversationRecord[];
+      for (const c of all) convMap.set(c.id, c);
+    } catch {
+      // Fallback to memory mirror
+    } finally {
+      db.close();
+    }
+  }
+
+  return Array.from(convMap.values())
+    .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+    .map((c) => ({
+      id: c.id,
+      ownerUid: c.ownerUid,
+      title: c.title,
+      languageMode: c.languageMode,
+      lastEngineUsed: c.lastEngineUsed,
+      messageCount: c.messageCount,
+      createdAtMs: c.createdAtMs,
+      updatedAtMs: c.updatedAtMs,
+    }));
+}
+
+export async function listPersonalMessagesLocal(
+  conversationId: string
+): Promise<PersonalMessage[]> {
+  const msgMap = new Map<string, OfflinePersonalMessageRecord>();
+  for (const m of memoryPersonalMsgs.values()) {
+    if (m.conversationId === conversationId) msgMap.set(m.id, m);
+  }
+
+  const db = await openOfflineDb();
+  if (db) {
+    try {
+      const tx = db.transaction(STORE_PERSONAL_MSGS, 'readonly');
+      const all = (await txRequest(
+        tx.objectStore(STORE_PERSONAL_MSGS).getAll()
+      )) as OfflinePersonalMessageRecord[];
+      for (const m of all) {
+        if (m.conversationId === conversationId) msgMap.set(m.id, m);
+      }
+    } catch {
+      // Fallback to memory mirror
+    } finally {
+      db.close();
+    }
+  }
+
+  return Array.from(msgMap.values())
+    .sort((a, b) => a.message.orderIndex - b.message.orderIndex || a.createdAtMs - b.createdAtMs)
+    .map((m) => m.message);
+}
+
+export async function getPendingPersonalSyncSnapshot(): Promise<{
+  conversations: OfflinePersonalConversationRecord[];
+  messages: OfflinePersonalMessageRecord[];
+  pendingCount: number;
+}> {
+  const convMap = new Map<string, OfflinePersonalConversationRecord>();
+  for (const c of memoryPersonalConvs.values()) convMap.set(c.id, c);
+  const msgMap = new Map<string, OfflinePersonalMessageRecord>();
+  for (const m of memoryPersonalMsgs.values()) msgMap.set(m.id, m);
+
+  const db = await openOfflineDb();
+  if (db) {
+    try {
+      const tx = db.transaction([STORE_PERSONAL_CONVS, STORE_PERSONAL_MSGS], 'readonly');
+      const allConvs = (await txRequest(
+        tx.objectStore(STORE_PERSONAL_CONVS).getAll()
+      )) as OfflinePersonalConversationRecord[];
+      const allMsgs = (await txRequest(
+        tx.objectStore(STORE_PERSONAL_MSGS).getAll()
+      )) as OfflinePersonalMessageRecord[];
+      for (const c of allConvs) convMap.set(c.id, c);
+      for (const m of allMsgs) msgMap.set(m.id, m);
+    } catch {
+      // Fallback to memory mirror
+    } finally {
+      db.close();
+    }
+  }
+
+  const conversations = Array.from(convMap.values()).filter((c) => !c.synced);
+  const messages = Array.from(msgMap.values())
+    .filter((m) => !m.synced)
+    .sort((a, b) => a.createdAtMs - b.createdAtMs || a.message.orderIndex - b.message.orderIndex);
+
+  return {
+    conversations,
+    messages,
+    pendingCount: conversations.length + messages.length,
+  };
+}
+
+export async function markPersonalConversationRemoteCreated(conversationId: string): Promise<void> {
+  const mem = memoryPersonalConvs.get(conversationId);
+  if (mem) memoryPersonalConvs.set(conversationId, { ...mem, remoteCreated: true });
+  const db = await openOfflineDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction(STORE_PERSONAL_CONVS, 'readwrite');
+    const store = tx.objectStore(STORE_PERSONAL_CONVS);
+    const existing = (await txRequest(store.get(conversationId))) as
+      | OfflinePersonalConversationRecord
+      | undefined;
+    if (existing) await txRequest(store.put({ ...existing, remoteCreated: true }));
+  } catch {
+    // Ignore
+  } finally {
+    db.close();
+  }
+}
+
+export async function isPersonalConversationRemoteCreated(conversationId: string): Promise<boolean> {
+  const mem = memoryPersonalConvs.get(conversationId);
+  if (mem?.remoteCreated) return true;
+  const db = await openOfflineDb();
+  if (!db) return false;
+  try {
+    const tx = db.transaction(STORE_PERSONAL_CONVS, 'readonly');
+    const existing = (await txRequest(tx.objectStore(STORE_PERSONAL_CONVS).get(conversationId))) as
+      | OfflinePersonalConversationRecord
+      | undefined;
+    return Boolean(existing?.remoteCreated);
+  } catch {
+    return false;
+  } finally {
+    db.close();
+  }
+}
+
+export async function markPersonalConversationSynced(conversationId: string): Promise<void> {
+  const mem = memoryPersonalConvs.get(conversationId);
+  if (mem) memoryPersonalConvs.set(conversationId, { ...mem, remoteCreated: true, synced: true });
+  const db = await openOfflineDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction(STORE_PERSONAL_CONVS, 'readwrite');
+    const store = tx.objectStore(STORE_PERSONAL_CONVS);
+    const existing = (await txRequest(store.get(conversationId))) as
+      | OfflinePersonalConversationRecord
+      | undefined;
+    if (existing) await txRequest(store.put({ ...existing, remoteCreated: true, synced: true }));
+  } catch {
+    // Ignore
+  } finally {
+    db.close();
+  }
+}
+
+export async function markPersonalMessageSynced(messageId: string): Promise<void> {
+  const mem = memoryPersonalMsgs.get(messageId);
+  if (mem) memoryPersonalMsgs.set(messageId, { ...mem, synced: true });
+  const db = await openOfflineDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction(STORE_PERSONAL_MSGS, 'readwrite');
+    const store = tx.objectStore(STORE_PERSONAL_MSGS);
+    const existing = (await txRequest(store.get(messageId))) as
+      | OfflinePersonalMessageRecord
+      | undefined;
+    if (existing) await txRequest(store.put({ ...existing, synced: true }));
+  } catch {
+    // Ignore
+  } finally {
+    db.close();
+  }
+}
+
+export async function deletePersonalConversationLocal(conversationId: string): Promise<void> {
+  memoryPersonalConvs.delete(conversationId);
+  for (const [id, m] of memoryPersonalMsgs.entries()) {
+    if (m.conversationId === conversationId) memoryPersonalMsgs.delete(id);
+  }
+  const db = await openOfflineDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction([STORE_PERSONAL_CONVS, STORE_PERSONAL_MSGS], 'readwrite');
+    tx.objectStore(STORE_PERSONAL_CONVS).delete(conversationId);
+    const msgStore = tx.objectStore(STORE_PERSONAL_MSGS);
+    const allMsgs = (await txRequest(msgStore.getAll())) as OfflinePersonalMessageRecord[];
+    for (const m of allMsgs) {
+      if (m.conversationId === conversationId) {
+        msgStore.delete(m.id);
+      }
+    }
+  } catch {
+    // Ignore
+  } finally {
+    db.close();
+  }
+}
+
 export function clearInMemoryOfflineCacheForTests(): void {
   memoryConversations.clear();
   memoryMessages.clear();
+  memoryCheckpoints.clear();
+  memoryPersonalConvs.clear();
+  memoryPersonalMsgs.clear();
 }
