@@ -168,6 +168,8 @@ export function PersonalAiPage({ user, authReady, firestoreStatus }: PersonalAiP
   const [draft, setDraft] = useState('');
   const [isSending, setIsSending] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+  const [engineNotice, setEngineNotice] = useState('');
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
 
   // Voice conversation state
@@ -508,9 +510,9 @@ export function PersonalAiPage({ user, authReady, firestoreStatus }: PersonalAiP
   async function requestServerGeminiIfConfigured(
     ownerText: string,
     historyMsgs: PersonalMessage[]
-  ): Promise<{ replyText: string; available: boolean }> {
+  ): Promise<{ replyText: string; available: boolean; reason?: string }> {
     if (!isOnlineRef.current || !userRef.current) {
-      return { replyText: '', available: false };
+      return { replyText: '', available: false, reason: 'offline' };
     }
     try {
       const idToken = await userRef.current.getIdToken();
@@ -530,38 +532,44 @@ export function PersonalAiPage({ user, authReady, firestoreStatus }: PersonalAiP
         }),
       });
       const contentType = resp.headers.get('content-type') || '';
-      if (!resp.ok || !contentType.includes('application/json')) {
-        return { replyText: '', available: false };
+      if (!contentType.includes('application/json')) {
+        return { replyText: '', available: false, reason: 'static_host' };
       }
-      const data = (await resp.json()) as { available?: boolean; replyText?: string };
-      if (data.available && typeof data.replyText === 'string' && data.replyText.trim()) {
+      const data = (await resp.json()) as {
+        available?: boolean;
+        replyText?: string;
+        reason?: string;
+      };
+      if (resp.ok && data.available && typeof data.replyText === 'string' && data.replyText.trim()) {
         return { replyText: data.replyText.trim(), available: true };
       }
-      return { replyText: '', available: false };
+      return { replyText: '', available: false, reason: data.reason || 'unavailable' };
     } catch {
-      return { replyText: '', available: false };
+      return { replyText: '', available: false, reason: 'network_error' };
     }
   }
 
-  function speakAssistantReply(text: string, generationToken?: number) {
-    if (!speakerOnRef.current) return;
+  function speakAssistantReply(text: string, generationToken?: number, msgId?: string) {
     const mgr = turnManagerRef.current;
     if (voiceActiveRef.current && mgr && typeof generationToken === 'number') {
       const gate = mgr.requestStartAiPlayback(text, generationToken);
       if (!gate.allowed) return;
     }
 
+    if (msgId) setSpeakingMessageId(msgId);
     voiceProviderRef.current.speak({
       text,
       preferLocal: !isOnlineRef.current,
       rate: 0.98,
       pitch: 1.02,
       onEnd: () => {
+        setSpeakingMessageId((prev) => (prev === msgId ? null : prev));
         if (mgr && typeof generationToken === 'number') {
           mgr.finishAiPlayback(generationToken);
         }
       },
       onError: () => {
+        setSpeakingMessageId((prev) => (prev === msgId ? null : prev));
         if (mgr && typeof generationToken === 'number') {
           mgr.finishAiPlayback(generationToken);
         }
@@ -642,10 +650,15 @@ export function PersonalAiPage({ user, authReady, firestoreStatus }: PersonalAiP
       if (geminiRes.available && geminiRes.replyText) {
         finalReplyText = geminiRes.replyText;
         engineUsed = 'gemini_server';
+        setEngineNotice('');
         personalMemoryRef.current = {
           ...personalMemoryRef.current,
           lastResponseText: finalReplyText,
         };
+      } else if (geminiRes.reason === 'gemini_request_failed') {
+        setEngineNotice('Server Gemini temporarily unavailable — answered with Local Bilingual Engine.');
+      } else {
+        setEngineNotice('');
       }
       setActiveEngineMode(engineUsed);
 
@@ -688,9 +701,7 @@ export function PersonalAiPage({ user, authReady, firestoreStatus }: PersonalAiP
       await refreshLocalConversationsList();
 
       if (speakerOnRef.current && (sourceMode === 'voice' || voiceActiveRef.current)) {
-        speakAssistantReply(finalReplyText, genToken);
-      } else if (speakerOnRef.current && sourceMode === 'text' && voiceActiveRef.current) {
-        speakAssistantReply(finalReplyText, genToken);
+        speakAssistantReply(finalReplyText, genToken, assistantMsg.id);
       }
 
       if (isOnlineRef.current) {
@@ -880,6 +891,7 @@ export function PersonalAiPage({ user, authReady, firestoreStatus }: PersonalAiP
   }
 
   function handleStopAiSpeakingNow() {
+    setSpeakingMessageId(null);
     turnManagerRef.current?.interruptAi('manual');
     stopBrowserSpeech();
   }
@@ -1315,8 +1327,13 @@ export function PersonalAiPage({ user, authReady, firestoreStatus }: PersonalAiP
                 onClick={() => {
                   const next = recLang === 'en-US' ? 'ur-PK' : 'en-US';
                   setRecLang(next);
-                  if (voiceActive) {
-                    stopVoiceConversation();
+                  recLangRef.current = next;
+                  if (voiceActive && recognitionRef.current) {
+                    try {
+                      recognitionRef.current.abort();
+                    } catch {
+                      // onend loop restarts automatically with updated recLangRef
+                    }
                   }
                 }}
                 className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-white border border-slate-200 text-slate-700 hover:bg-slate-100"
@@ -1331,7 +1348,10 @@ export function PersonalAiPage({ user, authReady, firestoreStatus }: PersonalAiP
                 onClick={() => {
                   const next = !speakerOn;
                   setSpeakerOn(next);
-                  if (!next) stopBrowserSpeech();
+                  if (!next) {
+                    setSpeakingMessageId(null);
+                    stopBrowserSpeech();
+                  }
                 }}
                 className={`p-1.5 rounded-lg border text-xs ${
                   speakerOn
@@ -1345,6 +1365,20 @@ export function PersonalAiPage({ user, authReady, firestoreStatus }: PersonalAiP
               </button>
             </div>
           </div>
+
+          {engineNotice && (
+            <div className="mx-4 mt-2 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-800 flex items-center justify-between gap-2">
+              <span>{engineNotice}</span>
+              <button
+                type="button"
+                onClick={() => setEngineNotice('')}
+                className="text-amber-600 hover:text-amber-900"
+                aria-label="Dismiss notice"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {voiceError && (
             <div className="mx-4 mt-2 px-3 py-2 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 flex items-center justify-between gap-2">
@@ -1425,23 +1459,48 @@ export function PersonalAiPage({ user, authReady, firestoreStatus }: PersonalAiP
                         </span>
 
                         {!isOwner && (
-                          <button
-                            type="button"
-                            onClick={() => void handleCopyText(msg.id, msg.text)}
-                            className="inline-flex items-center gap-1 text-slate-500 hover:text-teal-700 font-medium"
-                          >
-                            {copiedId === msg.id ? (
-                              <>
-                                <Check className="w-3 h-3 text-emerald-600" />
-                                <span className="text-emerald-600">Copied</span>
-                              </>
-                            ) : (
-                              <>
-                                <Copy className="w-3 h-3" />
-                                <span>Copy</span>
-                              </>
-                            )}
-                          </button>
+                          <div className="inline-flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (speakingMessageId === msg.id) {
+                                  handleStopAiSpeakingNow();
+                                } else {
+                                  speakAssistantReply(msg.text, undefined, msg.id);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 text-slate-500 hover:text-teal-700 font-medium"
+                            >
+                              {speakingMessageId === msg.id ? (
+                                <>
+                                  <Square className="w-3 h-3 fill-current text-rose-600" />
+                                  <span className="text-rose-600">Stop</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Volume2 className="w-3 h-3" />
+                                  <span>Listen</span>
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyText(msg.id, msg.text)}
+                              className="inline-flex items-center gap-1 text-slate-500 hover:text-teal-700 font-medium"
+                            >
+                              {copiedId === msg.id ? (
+                                <>
+                                  <Check className="w-3 h-3 text-emerald-600" />
+                                  <span className="text-emerald-600">Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  <span>Copy</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
                         )}
                       </div>
                     </div>

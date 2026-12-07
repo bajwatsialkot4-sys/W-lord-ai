@@ -155,9 +155,10 @@ async function startServer() {
         model: 'gemini-4-hydrogen',
       });
     } catch {
-      res.json({
+      res.status(502).json({
         available: false,
         reason: 'gemini_request_failed',
+        error: 'Gemini server request failed; fell back to Local Bilingual Engine.',
       });
     }
   });
